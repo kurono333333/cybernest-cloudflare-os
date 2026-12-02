@@ -2112,7 +2112,8 @@ async function runAgentPass(
   // instead (see AiChatAgentContext.alwaysAvailableResources). One the chat can no longer reach
   // drops out.
   let currentResources = alwaysAvailableResources(seedBindings);
-  const hasWorkNotes = currentResources.some(resource => resource.name === "KNOWLEDGE");
+  const hasWorkNotes = currentResources.some(resource =>
+      resource.name === "KNOWLEDGE" && resource.catalog?.entries.some(entry => entry.id === "work-note-wiki"));
   let listedResources = checkpoint?.alwaysAvailableResources ??
       agentContext.alwaysAvailableResources ?? currentResources;
   let alwaysAvailable = listedResources.filter(listed =>
