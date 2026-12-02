@@ -102,6 +102,7 @@ type ManagerKnowledgeAccountCreator = {
 
 type ManagerKnowledgeAccountStub = {
   checkOwnerWorkWiki(managerId:string,use:import("./work-note.js").WorkWikiUse):Promise<boolean>;
+  commitOwnerWithdrawal(managerId:string,draft:unknown,confirmed:boolean):Promise<unknown>;
   openOwnerWorkNote(managerId:string,note:string,version:string):Promise<unknown>;
   describe(): Promise<AccountDescription>;
   inspectManagerBinding(managerId: string): Promise<"legacy" | "bound" | "incompatible">;
@@ -1217,6 +1218,32 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
         typeof raw.value.generation!=="number" || !Number.isSafeInteger(raw.value.generation)) throw new Error("Manager Knowledge dependency_unavailable.");
     this.#requireManagerKnowledgePreflight(id);
     return {note,version,markdown:raw.value.markdown,generation:raw.value.generation};
+  }
+
+  async workNoteWithdrawal(input:import("@gadgets/workshop-shared/api").WorkNoteWithdrawalIntent,confirm:boolean):Promise<"ready"|"pending"|"withdrawn"|"conflict"> {
+    const profile=this.storage.profile.get();
+    if (!profile || profile.type!=="user" || !CYBERNEST_MANAGER_UUID.test(profile.id) || typeof confirm!=="boolean")
+      throw new Error("Manager Knowledge permission_denied.");
+    const {workspace,chat,operation,note,version}=input;
+    const ws=this.#workNoteWorkspace(profile.id,workspace,chat);
+    const fixed=await ws.ownerWithdrawal(this.ctx.id.toString(),chat,operation,note,version);
+    if (fixed.receipt) return "withdrawn";
+    if (!fixed.draftJson || typeof fixed.version!=="string") throw new Error("Manager Knowledge invalid_input.");
+    const account=(await this.#readManagerKnowledgeAccountSlots(profile.id))[0];
+    if (account?.kind!=="bound") throw new Error("Manager Knowledge dependency_unavailable.");
+    this.#requireManagerKnowledgePreflight(profile.id);
+    const raw=await (account.record.account as unknown as ManagerKnowledgeAccountStub).commitOwnerWithdrawal(profile.id,JSON.parse(fixed.draftJson),confirm);
+    if (!isRecord(raw)) throw new Error("Manager Knowledge integrity_failure.");
+    if (raw.ok===false && raw.code==="conflict") return "conflict";
+    if (raw.ok!==true || !isRecord(raw.value)) throw new Error("Manager Knowledge dependency_unavailable.");
+    const receipt=raw.value;
+    if (receipt.status==="not_found" && !confirm) return "ready";
+    if (receipt.status==="conflict") return "conflict";
+    if (receipt.status==="pending") return "pending";
+    if (receipt.status!=="saved" || receipt.note!==note || receipt.version!==fixed.version ||
+        typeof receipt.generation!=="number" || !Number.isSafeInteger(receipt.generation)) throw new Error("Manager Knowledge integrity_failure.");
+    await ws.acknowledgeOwnerWorkNote(this.ctx.id.toString(),chat,operation,{note,version:fixed.version,generation:receipt.generation});
+    return "withdrawn";
   }
 
   async checkWorkspaceWorkWiki(workspaceId:string,chat:number,use:import("./work-note.js").WorkWikiUse):Promise<boolean> {

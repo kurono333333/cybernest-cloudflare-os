@@ -505,7 +505,11 @@ export type DeviceSessionHandoffStart = {
 };
 
 /** Top-level API exposed to the user after they have authenticated. */
+export type WorkNoteWithdrawalIntent = {workspace:string; chat:number; operation:string; note:string; version:string};
+
 export interface AuthenticatedApi extends RpcTarget {
+  /** Look up this owner's frozen withdrawal, or deliver it after confirmation in the source view. */
+  workNoteWithdrawal(input: WorkNoteWithdrawalIntent, confirm:boolean):Promise<"ready"|"pending"|"withdrawn"|"conflict">;
   /** Read a current saved note through the authenticated owner's private Knowledge role. */
   readOwnWorkNote(note:string,version:string):Promise<{note:string;version:string;markdown:string;generation:number}|null>;
   /** Get profile info for the user who is logged in. */

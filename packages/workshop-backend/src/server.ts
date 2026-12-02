@@ -447,6 +447,11 @@ class AuthenticatedApiImpl extends RpcTarget implements AuthenticatedApi {
     return admins.includes(name);
   }
 
+  workNoteWithdrawal(input:import("@gadgets/workshop-shared/api").WorkNoteWithdrawalIntent,confirm:boolean) {
+    if (this.accessSession?.expiresAt !== undefined && this.accessSession.expiresAt <= Date.now()) throw new Error("Access session expired.");
+    return this.#user.workNoteWithdrawal(input,confirm);
+  }
+
   readOwnWorkNote(note:string,version:string):Promise<{note:string;version:string;markdown:string;generation:number}|null> {
     if (this.accessSession?.expiresAt !== undefined && this.accessSession.expiresAt <= Date.now()) throw new Error("Access session expired.");
     return retryOnDoReset(()=>this.#user.readOwnWorkNote(note,version));

@@ -1,33 +1,51 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
+import type { WorkNoteWithdrawalIntent } from "@gadgets/workshop-shared/api";
 import { useAuthenticatedApi } from "../AuthContext";
 import { useDocumentTitle } from "../useDocumentTitle";
 
+type Search = { workspace?: string; chat?: number; operation?: string };
 export const Route = createFileRoute("/knowledge/notes/$note/versions/$version")({
+  validateSearch: (raw: Record<string, unknown>): Search => {
+    const chat = typeof raw.chat === "number" ? raw.chat :
+      typeof raw.chat === "string" && /^\d+$/u.test(raw.chat) ? Number(raw.chat) : -1;
+    if (typeof raw.workspace === "string" && typeof raw.operation === "string" && Number.isSafeInteger(chat) && chat >= 0)
+      return {workspace: raw.workspace, operation: raw.operation, chat};
+    return {};
+  },
   component: WorkNoteSource,
 });
 
-type View = { status: "loading" | "missing" | "offline" } | { status: "ready"; markdown: string };
+type View = { status: "loading" | "missing" | "offline" | "pending" | "withdrawn" | "conflict" } | { status: "ready"; markdown: string };
 function WorkNoteSource() {
   const { note, version } = Route.useParams();
+  const { workspace, chat, operation } = Route.useSearch();
+  const intent=workspace && operation && chat!==undefined ? {workspace, chat, operation, note, version} : undefined;
+  return <Source key={JSON.stringify([note,version,workspace,chat,operation])} note={note} version={version} intent={intent}/>;
+}
+
+function Source({note,version,intent}:{note:string;version:string;intent?:WorkNoteWithdrawalIntent}) {
   const { authenticatedApi } = useAuthenticatedApi();
   const [view, setView] = useState<View>({ status: "loading" });
   const [attempt, setAttempt] = useState(0);
   useDocumentTitle("作業メモ");
+  const { workspace, chat, operation }=intent??{};
   useEffect(() => {
     let active = true;
     let request = 0;
     async function load() {
       const current = ++request;
-      setView({ status: "loading" });
+      const show=(value:View)=>{if(active && current===request)setView(value);};
+      show({status:"loading"});
       if (document.visibilityState === "hidden") return;
       try {
+        if (workspace && operation && chat!==undefined) {
+          const state=await authenticatedApi.workNoteWithdrawal({workspace,chat,operation,note,version},false);
+          if(state!=="ready"){show({status:state});return;}
+        }
         const result = await authenticatedApi.readOwnWorkNote(note, version);
-        if (active && current === request)
-          setView(result ? { status: "ready", markdown: result.markdown } : { status: "missing" });
-      } catch {
-        if (active && current === request) setView({ status: "offline" });
-      }
+        show(result ? {status:"ready",markdown:result.markdown} : {status:workspace?"conflict":"missing"});
+      } catch { show({status:"offline"}); }
     }
     void load();
     document.addEventListener("visibilitychange", load);
@@ -35,35 +53,38 @@ function WorkNoteSource() {
       active = false;
       document.removeEventListener("visibilitychange", load);
     };
-  }, [authenticatedApi, note, version, attempt]);
+  }, [authenticatedApi, note, version, workspace,chat,operation,attempt]);
+  async function confirm() {
+    if (!intent) return;
+    setView({status:"loading"});
+    try {
+      const status=await authenticatedApi.workNoteWithdrawal(intent,true);
+      if (status==="ready") setAttempt(n=>n+1);
+      else setView({status});
+    } catch { setView({status:"offline"}); }
+  }
   return (
     <main style={{ maxWidth: "48rem", margin: "0 auto", padding: "2rem 1.25rem" }}>
       <h1>作業メモ</h1>
-      {view.status === "ready" ? (
-        <>
-          <p>
-            保存版 <code>{version}</code>
-          </p>
-          <article style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", lineHeight: 1.7 }}>
-            {view.markdown}
-          </article>
-        </>
-      ) : (
-        <div role="status">
-          {view.status === "loading" ? (
-            "出典を確認しています。"
-          ) : view.status === "missing" ? (
-            "この版は取り下げられたか、現在のアカウントでは開けません。"
-          ) : (
-            <>
-              出典を読み込めませんでした。{" "}
-              <button type="button" onClick={() => setAttempt((n) => n + 1)}>
-                再試行
-              </button>
-            </>
-          )}
-        </div>
-      )}
+      {(view.status==="ready" || view.status==="pending" || view.status==="withdrawn") &&
+        <p>対象メモ <code>{note}</code> ／ 保存版 <code>{version}</code></p>}
+      {view.status === "ready" && <>
+        <article style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", lineHeight: 1.7 }}>{view.markdown}</article>
+        {intent && <section aria-labelledby="withdraw-heading">
+          <h2 id="withdraw-heading">このメモを取り下げますか？</h2>
+          <p>このメモの全版の本文と、これだけを根拠にしたWikiの節が開けなくなります。元の会話・成果物と、SurrealDB・R2の保全用コピーは残ります。配送中はOSの作業領域にも原稿が残ります。</p>
+          <p>取り下げは取り消せません。もう一度使うときは、チャットで新しいメモとして記録を指示してください。</p>
+          <button type="button" onClick={()=>void confirm()}>このメモを取り下げる</button>
+        </section>}
+      </>}
+      {view.status!=="ready" && <div role="status">
+        {view.status==="loading" && "確認しています。"}
+        {view.status==="withdrawn" && "取り下げ済みです。再び使う場合は、チャットで新しいメモとして記録を指示してください。"}
+        {view.status==="conflict" && "この版は現在の対象と一致しません。チャットで最新の版を確認してください。"}
+        {view.status==="missing" && "この版は現在のアカウントでは開けません。"}
+        {view.status==="pending" && <>取り下げを受け付けました。 <button type="button" onClick={()=>void confirm()}>完了を確認</button></>}
+        {view.status==="offline" && <>接続を確認できませんでした。 <button type="button" onClick={()=>setAttempt(n=>n+1)}>再試行</button></>}
+      </div>}
     </main>
   );
 }

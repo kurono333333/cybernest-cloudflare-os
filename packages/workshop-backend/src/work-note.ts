@@ -1,3 +1,11 @@
+export type ImageRegion = {left:number;top:number;right:number;bottom:number};
+export function validImageRegion(v:unknown):v is ImageRegion {
+  if (!record(v)) return false;
+  const {left,top,right,bottom}=v;
+  return [left,top,right,bottom].every(n=>typeof n==="number" && Number.isInteger(n) && n>=0 && n<=10000) &&
+    typeof left==="number" && typeof right==="number" && left<right && typeof top==="number" && typeof bottom==="number" && top<bottom;
+}
+
 /** Source IDs come from the model. The native workspace resolves the author, original and version. */
 export type WorkNoteProposal = {
   instructionSequence: number;
@@ -5,7 +13,7 @@ export type WorkNoteProposal = {
   messageSequences: number[];
   markdown: string;
   experiences: unknown[];
-  attachmentSelectors?: { sequence: number; id: string; version: string; location: string }[];
+  attachmentSelectors?: { sequence: number; id: string; version: string; location: string; region?: ImageRegion; observation?:string }[];
   mode?: "withdraw" | "feedback";
   review?: { section: string; generation: number };
   correction?: { note: string; baseVersion: string };
@@ -22,7 +30,7 @@ export type FixedWorkNote = {
   review?: { section: string; generation: number };
   instruction: { chat: string; message: string };
   messages: { ref: string; role: "user" | "assistant"; text: string; replyTo?: string }[];
-  artifacts: { ref: string; version: string; location: string; text: string }[];
+  artifacts: { ref: string; version: string; location: string; text: string; image?: {mimeType:string;sha256:string;region:ImageRegion} }[];
 };
 export type WorkWikiUse = { query: { scenes: string[]; topics: string[] }; signature: string };
 export type WorkWikiRead = WorkWikiUse & { chat: number; from: number; through?: number };
@@ -47,6 +55,7 @@ export type WorkNoteOutboxRecord = {
   operation: string;
   instruction: number;
   intent: string;
+  withdrawalBase?: string;
   draft?: FixedWorkNote;
   receipt?: WorkNoteSaved;
 };
@@ -106,7 +115,8 @@ export function decodeWorkNoteProposal(raw: unknown): WorkNoteProposal {
           (s) =>
             record(s) &&
             seq(s.sequence) &&
-            ["id", "version", "location"].every((k) => typeof s[k] === "string" && s[k].length),
+            ["id", "version", "location"].every((k) => typeof s[k] === "string" && s[k].length) &&
+            (s.region===undefined && s.observation===undefined || validImageRegion(s.region) && typeof s.observation==="string" && s.observation.trim().length>0 && s.observation.length<=2048),
         )))
   )
     throw new Error("Manager Knowledge invalid_input.");

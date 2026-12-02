@@ -903,6 +903,20 @@ describe("Cybernest Manager runtime", () => {
       expect(current.compacted).toBeUndefined();
       expect(current.messages.map(m=>m.sequence)).toEqual([5]);
       expect(await workspace.getChatMessage(chat,4)).toBeUndefined();
+
+      const image=Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/gX8AAAAASUVORK5CYII="),c=>c.charCodeAt(0));
+      const oid=await workspace.uploadBlob(image);
+      const region={left:0,top:0,right:10000,bottom:10000};
+      await seedHistory(workspaceId,chat,[{...historyMessage(chat,6,"この画像を使う。"),author,
+        attachments:[{id:"still",oid,mimeType:"image/png",size:image.length,workspacePath:"shots/still.png"}]},
+        {...historyMessage(chat,7,"画像の所見を記録して。"),author}]);
+      const selector={sequence:6,id:"still",version:oid,location:"shots/still.png",region,observation:"画面は1ピクセル。"};
+      const capture={...shape,instructionSequence:7,directive:"記録して",messageSequences:[6],attachmentSelectors:[selector]};
+      const snap=await stub.freezeOwnerWorkNote(owner,chat,capture);
+      if (!("artifacts" in snap)) throw new Error("Expected frozen image evidence");
+      const digest=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",image)),n=>n.toString(16).padStart(2,"0")).join("");
+      expect(snap.artifacts).toMatchObject([{ref:"still",version:oid,text:selector.observation,image:{mimeType:"image/png",sha256:digest,region}}]);
+      await expect(async()=>await stub.freezeOwnerWorkNote(owner,chat,{...capture,attachmentSelectors:[{...selector,version:"different-blob"}]})).rejects.toThrow(/invalid_input/);
     } finally {
       workspace[Symbol.dispose]();
       session.api[Symbol.dispose]();

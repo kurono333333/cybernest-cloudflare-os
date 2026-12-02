@@ -10257,9 +10257,16 @@ export class OverseerDurableObject extends DurableObject<Cloudflare.Env> {
       messages.push({ref:String(sequence),role:m.author.type==="user"?"user":"assistant",text:m.message});
       for (const selector of selectors.filter(s=>s.sequence===sequence)) {
         const attachment=m.attachments?.find(a=>a.id===selector.id && a.oid===selector.version && a.workspacePath===selector.location);
-        if (!attachment || !isTextLikeAttachmentMimeType(attachment.mimeType)) throw new Error("Manager Knowledge invalid_input.");
-        const bytes=await this.impl.getChatAttachmentData(chat,attachment.id);
-        artifacts.push({ref:attachment.id,version:selector.version,location:selector.location,text:new TextDecoder("utf-8",{fatal:true,ignoreBOM:false}).decode(bytes)});
+        if (!attachment?.oid) throw new Error("Manager Knowledge invalid_input.");
+        const bytes=this.impl.gitStore.readBlob(attachment.oid);
+        const fixed={ref:attachment.id,version:attachment.oid,location:selector.location};
+        if (selector.region && selector.observation && /^image\/(?:png|jpeg|webp|gif|avif)$/iu.test(attachment.mimeType) && bytes.length) {
+          const hash=new Uint8Array(await crypto.subtle.digest("SHA-256",bytes.slice().buffer));
+          const sha256=Array.from(hash,n=>n.toString(16).padStart(2,"0")).join("");
+          artifacts.push({...fixed,text:selector.observation,image:{mimeType:attachment.mimeType,sha256,region:selector.region}});
+        } else if (!selector.region && !selector.observation && isTextLikeAttachmentMimeType(attachment.mimeType)) {
+          artifacts.push({...fixed,text:new TextDecoder("utf-8",{fatal:true,ignoreBOM:false}).decode(bytes)});
+        } else throw new Error("Manager Knowledge invalid_input.");
       }
     }
     const scope=JSON.stringify([ownerId,this.ctx.id.toString(),chat]);
@@ -10279,8 +10286,19 @@ export class OverseerDurableObject extends DurableObject<Cloudflare.Env> {
       baseVersion:proposal.correction?.baseVersion??null,markdown:proposal.mode?directive.message:proposal.markdown,experiences:proposal.experiences,
       ...(proposal.mode?{mode:proposal.mode}:{}), ...(proposal.review?{review:proposal.review}:{}),
       instruction:{chat:scope,message:String(directive.sequence)},messages,artifacts};
-    outbox.put({chat,operation,instruction:directive.sequence,intent,draft});
+    outbox.put({chat,operation,instruction:directive.sequence,intent,draft,
+      ...(draft.mode==="withdraw" && draft.baseVersion ? {withdrawalBase:draft.baseVersion}: {})});
     return draft;
+  }
+
+  ownerWithdrawal(owner:string,chat:number,operation:string,note:string,version:string) {
+    if (this.impl.ownerId!==owner) throw new Error("Manager Knowledge permission_denied.");
+    const row=this.impl.storage.workNoteOutbox.get(chatKeyPrefix(chat)+operation);
+    if (!row || row.withdrawalBase!==version || (row.draft??row.receipt)?.note!==note ||
+        (row.draft && row.draft.mode!=="withdraw")) throw new Error("Manager Knowledge invalid_input.");
+    if (row.receipt) return {receipt:row.receipt};
+    if (!row.draft) throw new Error("Manager Knowledge dependency_unavailable.");
+    return {draftJson:JSON.stringify(row.draft),version:row.draft.version};
   }
 
   /** The private writer's success is recorded before the outgoing draft is discarded. */
