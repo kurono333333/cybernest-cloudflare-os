@@ -369,6 +369,7 @@ export interface AgentHooks {
    * pass can compact or persist steps.
    */
   loadChatHistory(chatId: number): ChatHistory;
+  filterWorkWikiHistory?(chatId:number,history:ChatHistory):Promise<ChatHistory>;
 
   /** Publish a compaction checkpoint: later history loads start from it. */
   commitChatCompaction(chatId: number, checkpoint: CompactionCheckpoint): void;
@@ -1509,6 +1510,7 @@ export async function runAgent(
   let retries = 0;
   while (true) {
     let history = hooks.loadChatHistory(chatId);
+    if (hooks.filterWorkWikiHistory) history = await hooks.filterWorkWikiHistory(chatId,history);
     let outcome = await runAgentPass(
         hooks, handle, chatId, author, history, abortSignal, initiator, modelConfig, progress);
     if (outcome.type === "transientFailure") {
@@ -2110,6 +2112,7 @@ async function runAgentPass(
   // instead (see AiChatAgentContext.alwaysAvailableResources). One the chat can no longer reach
   // drops out.
   let currentResources = alwaysAvailableResources(seedBindings);
+  const hasWorkNotes = currentResources.some(resource => resource.name === "KNOWLEDGE");
   let listedResources = checkpoint?.alwaysAvailableResources ??
       agentContext.alwaysAvailableResources ?? currentResources;
   let alwaysAvailable = listedResources.filter(listed =>
@@ -2181,6 +2184,10 @@ async function runAgentPass(
           }
           parts.push(content.slice(pos));
           content = parts.join("");
+        }
+
+        if (hasWorkNotes && content && (msg.author.type === "user" || msg.author.type === "agent")) {
+          content = "[source message " + msg.sequence + "] " + content;
         }
 
         // The step's persisted model-facing snapshot, if it has one (agent steps persisted since
@@ -3164,6 +3171,8 @@ async function runAgentPass(
 
   // Shared guidance precedes deployment instructions for both agent types.
   systemPromptSlots[0] += `\n\n${COMMUNICATION_GUIDANCE}`;
+  if (hasWorkNotes) systemPromptSlots[0] += `\n\nUse the connected Knowledge resource's published Wiki when a new task has matching scene and topic conditions. On an explicit request by the owner to preserve work, use recordWorkNote with the original message sequence and exact unquoted directive. A draft, a quoted line of dialogue or a request to edit an artifact is ordinary work. Ask only when the requested scope is ambiguous. Preserve the user's conditions, decision and reason; distinguish artifact facts, model proposals and unknown reasons. Source character offsets refer to the actual message text after the bracketed source label. Report a save only on a saved receipt. When the owner disputes a Wiki interpretation, send mode feedback with the section identifier and generation from their published match. The original remains readable. Only a request to withdraw the original uses mode withdraw.`;
+
   if (instanceInstructions) {
     systemPromptSlots[0] += `\n\n${instanceInstructions}`;
   }

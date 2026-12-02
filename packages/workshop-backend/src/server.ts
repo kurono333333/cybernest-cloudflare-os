@@ -234,6 +234,20 @@ export class ManagerKnowledgeSourceReader
     return "cybernest-knowledge-source-read-v1";
   }
 
+  async acknowledgeWorkNote(workspace:string,chat:number,operation:string,receipt:{note:string;version:string;generation:number}):Promise<void> {
+    const {managerId}=this.ctx.props;
+    if (!CYBERNEST_MANAGER_UUID.test(managerId)) throw new TypeError("Knowledge source reader requires a Manager binding.");
+    const ns=this.ctx.exports.UserDurableObject;
+    await ns.get(ns.idFromName(managerId)).acknowledgeManagerWorkNote(managerId,workspace,chat,operation,receipt);
+  }
+
+  async freezeWorkNote(workspaceId:string, chat:number, proposal:unknown):Promise<unknown> {
+    const {managerId}=this.ctx.props;
+    if (!CYBERNEST_MANAGER_UUID.test(managerId)) throw new TypeError("Knowledge source reader requires a Manager binding.");
+    const ns=this.ctx.exports.UserDurableObject;
+    return ns.get(ns.idFromName(managerId)).freezeManagerWorkNote(managerId,workspaceId,chat,proposal);
+  }
+
   async verifySource(input: unknown): Promise<unknown> {
     const { managerId } = this.ctx.props;
     if (!CYBERNEST_MANAGER_UUID.test(managerId))
@@ -431,6 +445,11 @@ class AuthenticatedApiImpl extends RpcTarget implements AuthenticatedApi {
     }
 
     return admins.includes(name);
+  }
+
+  readOwnWorkNote(note:string,version:string):Promise<{note:string;version:string;markdown:string;generation:number}|null> {
+    if (this.accessSession?.expiresAt !== undefined && this.accessSession.expiresAt <= Date.now()) throw new Error("Access session expired.");
+    return retryOnDoReset(()=>this.#user.readOwnWorkNote(note,version));
   }
 
   whoami(): Promise<AiChatAuthorInfo> {

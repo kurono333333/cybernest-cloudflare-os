@@ -1415,6 +1415,14 @@ export function makeOverseerStorage(storage: DurableObjectStorage) {
         primaryKey: "externalChatKey",
       }),
 
+      workWikiReads: collection<import("../work-note.js").WorkWikiRead>()({
+        primaryKey: row => chatKeyPrefix(row.chat) + row.from + "/" + row.signature,
+      }),
+
+      workNoteOutbox: collection<import("../work-note.js").WorkNoteOutboxRecord>()({
+        primaryKey: row => chatKeyPrefix(row.chat) + row.operation,
+      }),
+
       chats: collection<StoredChatMessage>()({
         primaryKey: (msg: StoredChatMessage) => chatKey(msg.chatId, msg.sequence),
         uniqueIndexes: {

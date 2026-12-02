@@ -101,6 +101,8 @@ type ManagerKnowledgeAccountCreator = {
 };
 
 type ManagerKnowledgeAccountStub = {
+  checkOwnerWorkWiki(managerId:string,use:import("./work-note.js").WorkWikiUse):Promise<boolean>;
+  openOwnerWorkNote(managerId:string,note:string,version:string):Promise<unknown>;
   describe(): Promise<AccountDescription>;
   inspectManagerBinding(managerId: string): Promise<"legacy" | "bound" | "incompatible">;
   inspectBronzeRoles(managerId: string): Promise<ManagerKnowledgePreflight["bronzeRoles"]>;
@@ -1201,6 +1203,48 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
    * workspace selector is never used to find an arbitrary owner: it must already be a fully
    * created, owner-only workspace in this User DO's native registry.
    */
+  async readOwnWorkNote(note:string,version:string):Promise<{note:string;version:string;markdown:string;generation:number}|null> {
+    const profile=this.storage.profile.get();
+    if (!profile || profile.type!=="user" || !CYBERNEST_MANAGER_UUID.test(profile.id)) throw new Error("Manager Knowledge permission_denied.");
+    const id=profile.id;
+    this.#requireManagerKnowledgePreflight(id);
+    const account=(await this.#readManagerKnowledgeAccountSlots(id))[0];
+    if (account?.kind!=="bound") throw new Error("Manager Knowledge dependency_unavailable.");
+    const raw=await (account.record.account as unknown as ManagerKnowledgeAccountStub).openOwnerWorkNote(id,note,version);
+    if (!isRecord(raw)) throw new Error("Manager Knowledge integrity_failure.");
+    if (raw.ok===false && (raw.code==="not_found" || raw.code==="permission_denied")) return null;
+    if (raw.ok!==true || !isRecord(raw.value) || raw.value.note!==note || raw.value.version!==version || typeof raw.value.markdown!=="string" ||
+        typeof raw.value.generation!=="number" || !Number.isSafeInteger(raw.value.generation)) throw new Error("Manager Knowledge dependency_unavailable.");
+    this.#requireManagerKnowledgePreflight(id);
+    return {note,version,markdown:raw.value.markdown,generation:raw.value.generation};
+  }
+
+  async checkWorkspaceWorkWiki(workspaceId:string,chat:number,use:import("./work-note.js").WorkWikiUse):Promise<boolean> {
+    const profile=this.storage.profile.get();
+    if (!profile || profile.type!=="user" || !CYBERNEST_MANAGER_UUID.test(profile.id)) return false;
+    this.#workNoteWorkspace(profile.id,workspaceId,chat);
+    const account=(await this.#readManagerKnowledgeAccountSlots(profile.id))[0];
+    if (account?.kind!=="bound") throw new Error("Manager Knowledge dependency_unavailable.");
+    return (account.record.account as unknown as ManagerKnowledgeAccountStub).checkOwnerWorkWiki(profile.id,use);
+  }
+
+  #workNoteWorkspace(managerId:string,workspaceId:string,chat:number) {
+    const failure=this.#managerKnowledgePreflightFailure(managerId);
+    if (failure) throw new Error("Manager Knowledge "+failure+".");
+    const record=this.storage.gadgets.get(workspaceId);
+    if (!record || record.owner!==undefined || record.id!==workspaceId || !isFullyCreated(record) || !Number.isSafeInteger(chat) || chat<0)
+      throw new Error("Manager Knowledge permission_denied.");
+    const namespace=this.ctx.exports.OverseerDurableObject;
+    return namespace.get(namespace.idFromString(workspaceId));
+  }
+
+  async freezeManagerWorkNote(managerId:string,workspaceId:string,chat:number,proposal:unknown) {
+    return this.#workNoteWorkspace(managerId,workspaceId,chat).freezeOwnerWorkNote(this.ctx.id.toString(),chat,proposal);
+  }
+  async acknowledgeManagerWorkNote(managerId:string,workspaceId:string,chat:number,operation:string,receipt:{note:string;version:string;generation:number}) {
+    return this.#workNoteWorkspace(managerId,workspaceId,chat).acknowledgeOwnerWorkNote(this.ctx.id.toString(),chat,operation,receipt);
+  }
+
   async verifyManagerKnowledgeSource(
     managerId: string,
     input: unknown,

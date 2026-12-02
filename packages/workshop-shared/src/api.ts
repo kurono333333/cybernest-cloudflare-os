@@ -506,6 +506,8 @@ export type DeviceSessionHandoffStart = {
 
 /** Top-level API exposed to the user after they have authenticated. */
 export interface AuthenticatedApi extends RpcTarget {
+  /** Read a current saved note through the authenticated owner's private Knowledge role. */
+  readOwnWorkNote(note:string,version:string):Promise<{note:string;version:string;markdown:string;generation:number}|null>;
   /** Get profile info for the user who is logged in. */
   whoami(): Promise<AiChatAuthorInfo>;
 

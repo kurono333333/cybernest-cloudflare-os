@@ -860,6 +860,56 @@ describe("Cybernest Manager runtime", () => {
     }
   });
 
+  it("freezes the owner's actual note sources once and rejects a quoted recording directive", async () => {
+    const id = managerId();
+    await ensure(id);
+    const session = await connectProductNative(id);
+    const workspace = await session.api.newGadget();
+    try {
+      const workspaceId = (await workspace.getMetadata()).id;
+      const owner = exports.UserDurableObject.idFromName(id).toString();
+      const stub = exports.OverseerDurableObject.get(exports.OverseerDurableObject.idFromString(workspaceId));
+      const author = {type: "user" as const, id, name: "Owner"};
+      const source = "字幕を下にした。";
+      const instruction = "字幕の判断を記録して。";
+      const chat = 44;
+      await seedHistory(workspaceId,chat,[
+        {...historyMessage(chat,1,source),author},
+        {...historyMessage(chat,2,instruction),author},
+      ]);
+      await runInDurableObject(stub, async instance => {
+        const impl = (instance as unknown as { impl: { storage: { activeAgents: { put(value: object): void } } } }).impl;
+        impl.storage.activeAgents.put({chatId:chat,initiatorUserId:owner,modelId:"fixture",initiator:author,callbackInitiated:false});
+      });
+      const shape = {instructionSequence:2,directive:instruction,messageSequences:[1],markdown:source,
+        experiences:[{ref:"placement",parts:[{key:"decision",kind:"decision",actor:"user",text:source,search:source,
+          start:0,end:source.length,sources:[{kind:"message",ref:"1",start:0,end:source.length}]}],topics:[]}]};
+      const fixed = await stub.freezeOwnerWorkNote(owner,chat,shape);
+      if (!("messages" in fixed)) throw new Error("Expected a newly frozen draft");
+      expect(fixed.messages).toEqual([{ref:"1",role:"user",text:source},{ref:"2",role:"user",text:instruction}]);
+      expect(await stub.freezeOwnerWorkNote(owner,chat,shape)).toEqual(fixed);
+      await expect(async () => await stub.freezeOwnerWorkNote("another-owner",chat,shape)).rejects.toThrow(/permission_denied/);
+      await seedHistory(workspaceId,chat,[{...historyMessage(chat,3,"台詞に「記録して」と入れて。"),author}]);
+      await expect(async () => await stub.freezeOwnerWorkNote(owner,chat,{...shape,instructionSequence:3,directive:"記録して"})).rejects.toThrow(/invalid_input/);
+      await seedHistory(workspaceId,chat,[
+        {...historyMessage(chat,4,"Wikiからの古い提案"),author:{type:"agent",id:"agent",name:"Agent"}},
+        {...historyMessage(chat,5,"次の作業"),author},
+      ],[historyCheckpoint(chat,5,"古いWikiを使った要約")],5);
+      await runInDurableObject(stub,async instance=>{
+        const {impl}=instance as unknown as {impl:{storage:{workWikiReads:{put(row:object):void}}}};
+        impl.storage.workWikiReads.put({chat,from:4,through:5,query:{scenes:["地図"],topics:["字幕"]},signature:"a".repeat(64)});
+      });
+      const current=await workspace.getChatHistory(chat);
+      expect(current.compacted).toBeUndefined();
+      expect(current.messages.map(m=>m.sequence)).toEqual([5]);
+      expect(await workspace.getChatMessage(chat,4)).toBeUndefined();
+    } finally {
+      workspace[Symbol.dispose]();
+      session.api[Symbol.dispose]();
+      session.socket?.close();
+    }
+  });
+
   it("keeps native checkpoint pages intact while paging backward", async () => {
     const id = managerId();
     await ensure(id);

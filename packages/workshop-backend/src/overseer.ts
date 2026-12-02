@@ -86,6 +86,8 @@ import {
   type CreationApproval,
   type GadgetExportFormat,
 } from "@gadgets/workshop-shared/api";
+import { decodeWorkNoteProposal, isUnquotedDirective, type FixedWorkNote, type WorkNoteSaved, type WorkWikiUse, type WorkWikiRange, visibleWorkWikiMessage, workWikiMessages } from "./work-note.js";
+import { isTextLikeAttachmentMimeType } from "@gadgets/workshop-shared/api";
 import { buildBoundedChatHistoryPage } from "./chat-history-limits.js";
 import {
   assertChatAttachmentSize,
@@ -7086,6 +7088,30 @@ class OverseerImpl implements AgentHooks {
 
   // AgentHooks implementation: the history a pass replays. Messages before the checkpoint boundary
   // stay in storage for history paging.
+  async workWikiRanges(chat:number):Promise<WorkWikiRange[]> {
+    const reads=[...this.storage.workWikiReads.list({prefix:chatKeyPrefix(chat)})];
+    if (!reads.length) return [];
+    const ranges:WorkWikiRange[]=[];
+    const owner=this.ownerId ? this.users.get(this.users.idFromString(this.ownerId)) : undefined;
+    const through=Math.max(0,this.nextChatSequencePeek(chat)-1);
+    for (const read of reads) {
+      if (read.through!==undefined) {ranges.push({from:read.from,through:read.through});continue;}
+      try {
+        if (owner && await owner.checkWorkspaceWorkWiki(this.ctx.id.toString(),chat,{query:read.query,signature:read.signature})) continue;
+        this.storage.workWikiReads.put({...read,through});
+      } catch { /* Temporarily suppress dependent history while the grant cannot be checked. */ }
+      ranges.push({from:read.from,through});
+    }
+    return ranges;
+  }
+
+  async filterWorkWikiHistory(chat:number,history:ChatHistory):Promise<ChatHistory> {
+    const ranges=await this.workWikiRanges(chat);
+    if (!ranges.length) return history;
+    const checkpoint=history.checkpoint && ranges.every(r=>r.from>=history.checkpoint!.compactedTo) ? history.checkpoint : undefined;
+    return {...history,checkpoint,measuredTokens:0,chatMessages:history.chatMessages.filter(m=>visibleWorkWikiMessage(m,ranges))};
+  }
+
   loadChatHistory(chatId: number): ChatHistory {
     let checkpoint = this.getActiveChatCompaction(chatId);
     return {
@@ -10206,6 +10232,68 @@ export class OverseerDurableObject extends DurableObject<Cloudflare.Env> {
     await this.impl.runAlarmTasks(info?.retryCount);
   }
 
+  /** Freeze only original sources of the active owner-initiated chat for private delivery. */
+  async freezeOwnerWorkNote(ownerId:string, chat:number, raw:unknown):Promise<FixedWorkNote|{operation:string;receipt:WorkNoteSaved}> {
+    const proposal=decodeWorkNoteProposal(raw);
+    const active=this.impl.storage.activeAgents.get(chat);
+    if (!ownerId || this.impl.ownerId!==ownerId || active?.initiatorUserId!==ownerId || active.initiator.type!=="user" || active.callbackInitiated)
+      throw new Error("Manager Knowledge permission_denied.");
+    const history=this.impl.storage.chats;
+    const directive=history.get(chatKey(chat,proposal.instructionSequence));
+    if (directive?.type!=="message" || directive.author.type!=="user" || directive.author.id!==active.initiator.id ||
+        !isUnquotedDirective(directive.message,proposal.directive)) throw new Error("Manager Knowledge invalid_input.");
+    for (const msg of history.list({prefix:chatKeyPrefix(chat),reverse:true})) {
+      if (msg.sequence<=directive.sequence) break;
+      if (msg.type==="message" && msg.author.type==="user") throw new Error("Manager Knowledge invalid_input.");
+    }
+    const selectors=proposal.attachmentSelectors??[];
+    const selected=[...new Set([...proposal.messageSequences,...selectors.map(s=>s.sequence),directive.sequence])].sort((a,b)=>a-b);
+    const messages:FixedWorkNote["messages"]=[];
+    const artifacts:FixedWorkNote["artifacts"]=[];
+    for (const sequence of selected) {
+      const m=history.get(chatKey(chat,sequence));
+      if (!m || sequence>directive.sequence || m.type!=="message" || m.author.type==="gadget" || (m.author.type==="user" && m.author.id!==active.initiator.id))
+        throw new Error("Manager Knowledge invalid_input.");
+      messages.push({ref:String(sequence),role:m.author.type==="user"?"user":"assistant",text:m.message});
+      for (const selector of selectors.filter(s=>s.sequence===sequence)) {
+        const attachment=m.attachments?.find(a=>a.id===selector.id && a.oid===selector.version && a.workspacePath===selector.location);
+        if (!attachment || !isTextLikeAttachmentMimeType(attachment.mimeType)) throw new Error("Manager Knowledge invalid_input.");
+        const bytes=await this.impl.getChatAttachmentData(chat,attachment.id);
+        artifacts.push({ref:attachment.id,version:selector.version,location:selector.location,text:new TextDecoder("utf-8",{fatal:true,ignoreBOM:false}).decode(bytes)});
+      }
+    }
+    const scope=JSON.stringify([ownerId,this.ctx.id.toString(),chat]);
+    const sourceSpans=proposal.experiences.map((item)=>{
+      if (!item || typeof item!=="object" || !("parts" in item) || !Array.isArray(item.parts)) throw new Error("Manager Knowledge invalid_input.");
+      return item.parts.map((part:Record<string,unknown>)=>[part.kind,part.sources]);
+    });
+    const intent=JSON.stringify([scope,proposal.mode??"save",proposal.correction??null,proposal.review??null,selected.filter(s=>s!==directive.sequence),sourceSpans,selectors,proposal.separate?directive.sequence:null]);
+    const outbox=this.impl.storage.workNoteOutbox;
+    for (const item of outbox.list({prefix:chatKeyPrefix(chat)})) {
+      if (item.intent!==intent) continue;
+      if (item.instruction===directive.sequence && item.receipt) return {operation:item.operation,receipt:item.receipt};
+      if (item.draft && !item.receipt) return item.draft;
+    }
+    const operation=crypto.randomUUID();
+    const draft:FixedWorkNote={operation,note:proposal.correction?.note??crypto.randomUUID(),version:crypto.randomUUID(),
+      baseVersion:proposal.correction?.baseVersion??null,markdown:proposal.mode?directive.message:proposal.markdown,experiences:proposal.experiences,
+      ...(proposal.mode?{mode:proposal.mode}:{}), ...(proposal.review?{review:proposal.review}:{}),
+      instruction:{chat:scope,message:String(directive.sequence)},messages,artifacts};
+    outbox.put({chat,operation,instruction:directive.sequence,intent,draft});
+    return draft;
+  }
+
+  /** The private writer's success is recorded before the outgoing draft is discarded. */
+  acknowledgeOwnerWorkNote(owner:string,chat:number,operation:string,receipt:WorkNoteSaved):void {
+    if (this.impl.ownerId!==owner) throw new Error("Manager Knowledge permission_denied.");
+    const outbox=this.impl.storage.workNoteOutbox;
+    const prior=outbox.get(chatKeyPrefix(chat)+operation);
+    if (!prior || !Number.isSafeInteger(receipt.generation) || receipt.generation<=0 ||
+        (prior.draft??prior.receipt)?.note!==receipt.note || (prior.draft??prior.receipt)?.version!==receipt.version)
+      throw new Error("Manager Knowledge invalid_input.");
+    if (!prior.receipt) outbox.put({...prior,draft:undefined,receipt});
+  }
+
   // Initialize a brand-new workspace's storage. (Before git-backed code storage this also wrote
   // an empty Yjs snapshot as legacy code version 1; workspaces born since have no legacy code
   // log at all -- committed code exists only once a first commit lands in the git store.)
@@ -12014,7 +12102,8 @@ class OverseerClientInterface extends RpcTarget
     let checkpoint = beforeSequence === undefined
         ? this.impl.getActiveChatCompaction(chatId)
         : this.impl.getChatCompactionBelow(chatId, beforeSequence);
-    const compacted = checkpoint === undefined ? undefined : {
+    const ranges=await this.impl.workWikiRanges(chatId);
+    const compacted = checkpoint === undefined || ranges.some(r=>r.from<checkpoint.compactedTo) ? undefined : {
       to: checkpoint.compactedTo,
       summary: checkpoint.summary,
       ...(checkpoint.proposedChange === undefined
@@ -12022,12 +12111,12 @@ class OverseerClientInterface extends RpcTarget
     };
 
     return buildBoundedChatHistoryPage(
-      this.impl.storage.chats.list({
+      workWikiMessages(this.impl.storage.chats.list({
         prefix: chatKeyPrefix(chatId),
         start: checkpoint && chatKey(chatId, checkpoint.compactedTo),
         end: beforeSequence === undefined ? undefined : chatKey(chatId, beforeSequence),
         limit: CHAT_HISTORY_MAX_MESSAGES + 1,
-      }),
+      }),ranges),
       compacted,
       (message) => this.#getChatMessageForClient(message),
     );
@@ -12035,7 +12124,7 @@ class OverseerClientInterface extends RpcTarget
 
   async getChatMessage(chatId: number, sequence: number): Promise<AiChatMessage | undefined> {
     let msg = this.impl.storage.chats.get(chatKey(chatId, sequence));
-    return msg && this.#getChatMessageForClient(msg);
+    return msg && visibleWorkWikiMessage(msg,await this.impl.workWikiRanges(chatId)) ? this.#getChatMessageForClient(msg) : undefined;
   }
 
   #getChatMessageForClient(msg: StoredChatMessage): AiChatMessage {
@@ -13442,6 +13531,24 @@ class ApprovalQueueImpl extends RpcTarget implements ApprovalQueue {
    */
   getWorkspaceId(): string {
     return this.impl.ctx.id.toString();
+  }
+
+  rememberWorkWiki(use:WorkWikiUse):void {
+    const chat=this.getWorkNoteChat();
+    if (!/^[a-f0-9]{64}$/u.test(use.signature) || !Array.isArray(use.query.scenes) || !Array.isArray(use.query.topics))
+      throw new Error("Manager Knowledge invalid_input.");
+    const from=Math.max(0,this.impl.nextChatSequencePeek(chat)-1);
+    this.impl.storage.workWikiReads.put({chat,from,query:use.query,signature:use.signature});
+  }
+
+  getWorkNoteChat():number {
+    if (this.caller.from!=="agent" || this.hookId!==undefined) throw new Error("Manager Knowledge permission_denied.");
+    const active = this.impl.storage.activeAgents.get(this.caller.chatId);
+    if (!this.impl.ownerId || active?.initiatorUserId !== this.impl.ownerId ||
+        active.initiator.type !== "user" || active.callbackInitiated) {
+      throw new Error("Manager Knowledge permission_denied.");
+    }
+    return this.caller.chatId;
   }
 
   authorizeObservation(description: ObservationDescription): Promise<void> {
