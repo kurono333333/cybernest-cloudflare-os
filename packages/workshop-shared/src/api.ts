@@ -511,7 +511,7 @@ export interface AuthenticatedApi extends RpcTarget {
   /** Look up this owner's frozen withdrawal, or deliver it after confirmation in the source view. */
   workNoteWithdrawal(input: WorkNoteWithdrawalIntent, confirm:boolean):Promise<"ready"|"pending"|"withdrawn"|"conflict">;
   /** Read a current saved note through the authenticated owner's private Knowledge role. */
-  readOwnWorkNote(note:string,version:string):Promise<{note:string;version:string;markdown:string;generation:number}|null>;
+  readOwnWorkNote(note:string,version:string):Promise<{note:string;version:string;markdown:string;generation:number;experiences?:{ref:string;start:number}[]}|null>;
   /** Get profile info for the user who is logged in. */
   whoami(): Promise<AiChatAuthorInfo>;
 

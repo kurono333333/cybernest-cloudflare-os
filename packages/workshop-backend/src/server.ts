@@ -452,7 +452,7 @@ class AuthenticatedApiImpl extends RpcTarget implements AuthenticatedApi {
     return this.#user.workNoteWithdrawal(input,confirm);
   }
 
-  readOwnWorkNote(note:string,version:string):Promise<{note:string;version:string;markdown:string;generation:number}|null> {
+  readOwnWorkNote(note:string,version:string):Promise<{note:string;version:string;markdown:string;generation:number;experiences?:{ref:string;start:number}[]}|null> {
     if (this.accessSession?.expiresAt !== undefined && this.accessSession.expiresAt <= Date.now()) throw new Error("Access session expired.");
     return retryOnDoReset(()=>this.#user.readOwnWorkNote(note,version));
   }

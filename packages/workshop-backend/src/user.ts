@@ -1204,7 +1204,7 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
    * workspace selector is never used to find an arbitrary owner: it must already be a fully
    * created, owner-only workspace in this User DO's native registry.
    */
-  async readOwnWorkNote(note:string,version:string):Promise<{note:string;version:string;markdown:string;generation:number}|null> {
+  async readOwnWorkNote(note:string,version:string):Promise<{note:string;version:string;markdown:string;generation:number;experiences?:{ref:string;start:number}[]}|null> {
     const profile=this.storage.profile.get();
     if (!profile || profile.type!=="user" || !CYBERNEST_MANAGER_UUID.test(profile.id)) throw new Error("Manager Knowledge permission_denied.");
     const id=profile.id;
@@ -1217,7 +1217,10 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     if (raw.ok!==true || !isRecord(raw.value) || raw.value.note!==note || raw.value.version!==version || typeof raw.value.markdown!=="string" ||
         typeof raw.value.generation!=="number" || !Number.isSafeInteger(raw.value.generation)) throw new Error("Manager Knowledge dependency_unavailable.");
     this.#requireManagerKnowledgePreflight(id);
-    return {note,version,markdown:raw.value.markdown,generation:raw.value.generation};
+    const positions=raw.value.experiences;
+    const length=raw.value.markdown.length;
+    if(positions!==undefined && (!Array.isArray(positions)||!positions.every(p=>isRecord(p)&&typeof p.ref==="string"&&Number.isSafeInteger(p.start)&&typeof p.start==="number"&&p.start>=0&&p.start<length)))throw new Error("Manager Knowledge integrity_failure.");
+    return {note,version,markdown:raw.value.markdown,generation:raw.value.generation,...(Array.isArray(positions)?{experiences:positions as {ref:string;start:number}[]}:{})};
   }
 
   async workNoteWithdrawal(input:import("@gadgets/workshop-shared/api").WorkNoteWithdrawalIntent,confirm:boolean):Promise<"ready"|"pending"|"withdrawn"|"conflict"> {

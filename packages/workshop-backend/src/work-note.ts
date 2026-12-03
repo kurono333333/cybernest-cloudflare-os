@@ -1,3 +1,5 @@
+import type { StoredChatMessage } from "./storage-schema/overseer-storage.js";
+
 export type ImageRegion = {left:number;top:number;right:number;bottom:number};
 export function validImageRegion(v:unknown):v is ImageRegion {
   if (!record(v)) return false;
@@ -32,9 +34,9 @@ export type FixedWorkNote = {
   messages: { ref: string; role: "user" | "assistant"; text: string; replyTo?: string }[];
   artifacts: { ref: string; version: string; location: string; text: string; image?: {mimeType:string;sha256:string;region:ImageRegion} }[];
 };
-export type WorkWikiUse = { query: { scenes: string[]; topics: string[] }; signature: string };
+export type WorkWikiUse = {query:{scenes:string[];topics:string[]};signature:string;material?:{source:{note:string;version:string;experience:string;url:string};text?:string;section?:string;status?:string;parts?:{key:string;kind:string;actor:string;ref:string}[]}};
 export type WorkWikiRead = WorkWikiUse & { chat: number; from: number; through?: number };
-export type WorkWikiRange = { from: number; through: number };
+export type WorkWikiRange = { from: number; through: number; retained?: Map<number,string[]> };
 export function visibleWorkWikiMessage(
   message: { sequence: number; type: string; author?: { type: string } },
   ranges: readonly WorkWikiRange[],
@@ -44,10 +46,14 @@ export function visibleWorkWikiMessage(
     !ranges.some((r) => message.sequence >= r.from && message.sequence <= r.through)
   );
 }
-export function* workWikiMessages<
-  T extends { sequence: number; type: string; author?: { type: string } },
->(rows: Iterable<T>, ranges: readonly WorkWikiRange[]): IterableIterator<T> {
-  for (const row of rows) if (visibleWorkWikiMessage(row, ranges)) yield row;
+export function readableWorkWikiMessage(row:StoredChatMessage,ranges:readonly WorkWikiRange[]):StoredChatMessage|undefined {
+  if(visibleWorkWikiMessage(row,ranges))return row;
+  const material=[...new Set(ranges.flatMap(r=>r.retained?.get(row.sequence)??[]))];
+  if(!material.length)return;
+  return {chatId:row.chatId,sequence:row.sequence,timestamp:row.timestamp,author:row.author,type:"message",message:material.join("\n\n")};
+}
+export function* workWikiMessages(rows:Iterable<StoredChatMessage>,ranges:readonly WorkWikiRange[]):IterableIterator<StoredChatMessage>{
+  for(const row of rows){const visible=readableWorkWikiMessage(row,ranges);if(visible)yield visible;}
 }
 export type WorkNoteSaved = { note: string; version: string; generation: number };
 export type WorkNoteOutboxRecord = {

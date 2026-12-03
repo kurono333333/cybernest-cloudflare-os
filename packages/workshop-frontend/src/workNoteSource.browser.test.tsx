@@ -30,6 +30,19 @@ async function show() {
   const Component = Route.options.component!;
   await act(async () => root.render(<Component />));
 }
+it("opens the exact experience fragment supplied by the authenticated source view",async()=>{
+  vi.mocked(Route.useSearch).mockReturnValue({});
+  const ref="字幕の判断",extra="別の判断。";
+  api.readOwnWorkNote.mockResolvedValue({...source,markdown:extra+body,experiences:[{ref:"other",start:0},{ref,start:extra.length}],generation:2});
+  const prior=window.location.href;
+  try{
+    window.history.replaceState(null,"","#"+encodeURIComponent(ref));
+    await show();
+    await expect.element(page.getByText(body,{exact:true})).toBeVisible();
+    expect(document.getElementById(decodeURIComponent(window.location.hash.slice(1)))?.textContent).toBe(body);
+  }finally{window.history.replaceState(null,"",prior);}
+});
+
 it("shows the withdrawal scope and sends the frozen operation only on owner confirmation", async () => {
   let finish!: () => void;
   const accepted = new Promise<"withdrawn">((resolve) => {

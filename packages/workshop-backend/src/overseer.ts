@@ -86,7 +86,7 @@ import {
   type CreationApproval,
   type GadgetExportFormat,
 } from "@gadgets/workshop-shared/api";
-import { decodeWorkNoteProposal, isUnquotedDirective, type FixedWorkNote, type WorkNoteSaved, type WorkWikiUse, type WorkWikiRange, visibleWorkWikiMessage, workWikiMessages } from "./work-note.js";
+import { decodeWorkNoteProposal, isUnquotedDirective, type FixedWorkNote, type WorkNoteSaved, type WorkWikiUse, type WorkWikiRange, readableWorkWikiMessage, workWikiMessages } from "./work-note.js";
 import { isTextLikeAttachmentMimeType } from "@gadgets/workshop-shared/api";
 import { buildBoundedChatHistoryPage } from "./chat-history-limits.js";
 import {
@@ -7092,15 +7092,31 @@ class OverseerImpl implements AgentHooks {
     const reads=[...this.storage.workWikiReads.list({prefix:chatKeyPrefix(chat)})];
     if (!reads.length) return [];
     const ranges:WorkWikiRange[]=[];
+    const verified:{from:number;material:NonNullable<WorkWikiUse["material"]>}[]=[];
     const owner=this.ownerId ? this.users.get(this.users.idFromString(this.ownerId)) : undefined;
     const through=Math.max(0,this.nextChatSequencePeek(chat)-1);
     for (const read of reads) {
       if (read.through!==undefined) {ranges.push({from:read.from,through:read.through});continue;}
       try {
-        if (owner && await owner.checkWorkspaceWorkWiki(this.ctx.id.toString(),chat,{query:read.query,signature:read.signature})) continue;
+        if (owner && await owner.checkWorkspaceWorkWiki(this.ctx.id.toString(),chat,{query:read.query,signature:read.signature,...(read.material?{material:read.material}:{})})) {
+          if(read.material)verified.push({from:read.from,material:read.material});
+          continue;
+        }
         this.storage.workWikiReads.put({...read,through});
       } catch { /* Temporarily suppress dependent history while the grant cannot be checked. */ }
       ranges.push({from:read.from,through});
+    }
+    if(ranges.length && verified.length){
+      const rows=[...this.storage.chats.list({prefix:chatKeyPrefix(chat)})];
+      for(const {from,material} of verified){
+        const range=ranges.find(r=>from<=r.through && r.from<=through);
+        if(!range)continue;
+        const target=rows.find(row=>row.sequence>=Math.max(from,range.from) && row.sequence<=range.through && row.type==="message" && row.author.type==="agent");
+        if(!target)continue;
+        const retained=range.retained??=new Map();
+        const value=[material.status??"Wiki",material.text,material.source.url].filter(Boolean).join("\n");
+        retained.set(target.sequence,[...(retained.get(target.sequence)??[]),value]);
+      }
     }
     return ranges;
   }
@@ -7109,7 +7125,8 @@ class OverseerImpl implements AgentHooks {
     const ranges=await this.workWikiRanges(chat);
     if (!ranges.length) return history;
     const checkpoint=history.checkpoint && ranges.every(r=>r.from>=history.checkpoint!.compactedTo) ? history.checkpoint : undefined;
-    return {...history,checkpoint,measuredTokens:0,chatMessages:history.chatMessages.filter(m=>visibleWorkWikiMessage(m,ranges))};
+    const source=history.checkpoint && !checkpoint ? this.storage.chats.list({prefix:chatKeyPrefix(chat)}) : history.chatMessages;
+    return {...history,checkpoint,measuredTokens:0,chatMessages:[...workWikiMessages(source,ranges)]};
   }
 
   loadChatHistory(chatId: number): ChatHistory {
@@ -10274,6 +10291,40 @@ export class OverseerDurableObject extends DurableObject<Cloudflare.Env> {
       if (!item || typeof item!=="object" || !("parts" in item) || !Array.isArray(item.parts)) throw new Error("Manager Knowledge invalid_input.");
       return item.parts.map((part:Record<string,unknown>)=>[part.kind,part.sources]);
     });
+    const expired=messages.some(m=>m.role==="assistant")?await this.impl.workWikiRanges(chat):[];
+    const uses=[...this.impl.storage.workWikiReads.list({prefix:chatKeyPrefix(chat)})];
+    for(const exp of proposal.experiences){
+      const entry=exp as {parts:{text:string;kind:string;actor:string;sources:Record<string,unknown>[]}[]};
+      for(const part of entry.parts){
+        const sources:Record<string,unknown>[]=[];
+        for(const src of part.sources){
+          if(src.kind==="recent"){
+            const seen=uses.some(({material:m})=>m && m.source.note===src.note && m.source.version===src.version &&
+              m.source.experience===src.experience && m.parts?.some(p=>p.key===src.part && p.ref===src.ref));
+            if(!seen)throw new Error("Manager Knowledge invalid_input.");
+          }
+          if(src.kind==="wiki"){
+            const seen=uses.some(({material:m})=>m && m.section===src.section && m.text?.includes(part.text) &&
+              Array.isArray(src.dependencies) && src.dependencies.some(d=>d?.note===m.source.note && d.version===m.source.version));
+            if(!seen)throw new Error("Manager Knowledge invalid_input.");
+          }
+          const assistant=src.kind==="message" && messages.find(m=>m.ref===src.ref && m.role==="assistant");
+          const observed=assistant && uses.filter(u=>u.from<=Number(assistant.ref));
+          if(observed && observed.length){
+            const copy=observed.map(u=>u.material).find(m=>m?.text?.includes(part.text) && m.parts?.some(p=>p.kind===part.kind && p.actor===part.actor));
+            const cited=copy?.parts?.find(p=>p.kind===part.kind && p.actor===part.actor);
+            if(copy && cited){
+              sources.push({kind:"recent",ref:cited.ref,note:copy.source.note,version:copy.source.version,experience:copy.source.experience,part:cited.key});
+              continue;
+            }
+            if(part.sources.some(s=>s.kind==="wiki" || s.kind==="recent") || expired.some(r=>r.from<=Number(assistant.ref) && Number(assistant.ref)<=r.through))continue;
+          }
+          sources.push(src);
+        }
+        if(!sources.length)throw new Error("Manager Knowledge invalid_input.");
+        part.sources=sources;
+      }
+    }
     const intent=JSON.stringify([scope,proposal.mode??"save",proposal.correction??null,proposal.review??null,selected.filter(s=>s!==directive.sequence),sourceSpans,selectors,proposal.separate?directive.sequence:null]);
     const outbox=this.impl.storage.workNoteOutbox;
     for (const item of outbox.list({prefix:chatKeyPrefix(chat)})) {
@@ -12131,7 +12182,7 @@ class OverseerClientInterface extends RpcTarget
     return buildBoundedChatHistoryPage(
       workWikiMessages(this.impl.storage.chats.list({
         prefix: chatKeyPrefix(chatId),
-        start: checkpoint && chatKey(chatId, checkpoint.compactedTo),
+        start: compacted && checkpoint ? chatKey(chatId, checkpoint.compactedTo) : undefined,
         end: beforeSequence === undefined ? undefined : chatKey(chatId, beforeSequence),
         limit: CHAT_HISTORY_MAX_MESSAGES + 1,
       }),ranges),
@@ -12142,7 +12193,8 @@ class OverseerClientInterface extends RpcTarget
 
   async getChatMessage(chatId: number, sequence: number): Promise<AiChatMessage | undefined> {
     let msg = this.impl.storage.chats.get(chatKey(chatId, sequence));
-    return msg && visibleWorkWikiMessage(msg,await this.impl.workWikiRanges(chatId)) ? this.#getChatMessageForClient(msg) : undefined;
+    const visible=msg && readableWorkWikiMessage(msg,await this.impl.workWikiRanges(chatId));
+    return visible ? this.#getChatMessageForClient(visible) : undefined;
   }
 
   #getChatMessageForClient(msg: StoredChatMessage): AiChatMessage {
@@ -13556,7 +13608,7 @@ class ApprovalQueueImpl extends RpcTarget implements ApprovalQueue {
     if (!/^[a-f0-9]{64}$/u.test(use.signature) || !Array.isArray(use.query.scenes) || !Array.isArray(use.query.topics))
       throw new Error("Manager Knowledge invalid_input.");
     const from=Math.max(0,this.impl.nextChatSequencePeek(chat)-1);
-    this.impl.storage.workWikiReads.put({chat,from,query:use.query,signature:use.signature});
+    this.impl.storage.workWikiReads.put({...use,chat,from});
   }
 
   getWorkNoteChat():number {

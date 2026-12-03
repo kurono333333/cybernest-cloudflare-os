@@ -901,7 +901,7 @@ describe("Cybernest Manager runtime", () => {
       });
       const current=await workspace.getChatHistory(chat);
       expect(current.compacted).toBeUndefined();
-      expect(current.messages.map(m=>m.sequence)).toEqual([5]);
+      expect(current.messages.map(m=>m.sequence)).toEqual([1,2,3,5]);
       expect(await workspace.getChatMessage(chat,4)).toBeUndefined();
 
       const image=Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/gX8AAAAASUVORK5CYII="),c=>c.charCodeAt(0));

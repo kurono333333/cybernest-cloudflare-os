@@ -27,7 +27,7 @@ export const Route = createFileRoute("/knowledge/notes/$note/versions/$version")
 
 type View =
   | { status: "loading" | "missing" | "offline" | "pending" | "withdrawn" | "conflict" }
-  | { status: "ready"; markdown: string };
+  | { status: "ready"; markdown: string; experiences: {ref:string;start:number}[] };
 function WorkNoteSource() {
   const { note, version } = Route.useParams();
   const { workspace, chat, operation } = Route.useSearch();
@@ -85,7 +85,7 @@ function Source({
         const result = await authenticatedApi.readOwnWorkNote(note, version);
         show(
           result
-            ? { status: "ready", markdown: result.markdown }
+            ? { status: "ready", markdown: result.markdown, experiences: result.experiences ?? [] }
             : { status: workspace ? "conflict" : "missing" },
         );
       } catch {
@@ -100,6 +100,12 @@ function Source({
       document.removeEventListener("visibilitychange", load);
     };
   }, [authenticatedApi, note, version, workspace, chat, operation, attempt]);
+  useEffect(() => {
+    if(view.status!=="ready" || !window.location.hash) return;
+    let ref:string;
+    try {ref=decodeURIComponent(window.location.hash.slice(1));} catch {return;}
+    if(view.experiences.some(e=>e.ref===ref)) document.getElementById(ref)?.scrollIntoView?.({block:"nearest"});
+  },[view]);
   async function confirm() {
     if (!intent || submitting.current) return;
     submitting.current = true;
@@ -127,7 +133,8 @@ function Source({
       {view.status === "ready" && (
         <>
           <article style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", lineHeight: 1.7 }}>
-            {view.markdown}
+            {view.markdown.slice(0,view.experiences[0]?.start ?? view.markdown.length)}
+            {view.experiences.map((e,i)=><span key={e.ref} id={e.ref}>{view.markdown.slice(e.start,view.experiences[i+1]?.start)}</span>)}
           </article>
           {intent && (
             <section aria-labelledby="withdraw-heading">
