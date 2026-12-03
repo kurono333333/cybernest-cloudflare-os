@@ -917,6 +917,142 @@ describe("Cybernest Manager runtime", () => {
       const digest=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",image)),n=>n.toString(16).padStart(2,"0")).join("");
       expect(snap.artifacts).toMatchObject([{ref:"still",version:oid,text:selector.observation,image:{mimeType:"image/png",sha256:digest,region}}]);
       await expect(async()=>await stub.freezeOwnerWorkNote(owner,chat,{...capture,attachmentSelectors:[{...selector,version:"different-blob"}]})).rejects.toThrow(/invalid_input/);
+
+      const choices = ["字幕を上に置いた。", "字幕を下に置いた。"],
+        quote = choices[1]!;
+      const wikiText = "下の余白を残した。";
+      await seedHistory(workspaceId, chat, [
+        {
+          ...historyMessage(chat, 8, quote),
+          author: { type: "agent", id: "agent", name: "Agent" },
+        },
+        { ...historyMessage(chat, 9, instruction), author },
+      ]);
+      const materialSource = {
+        note: "atlas",
+        version: "v1",
+        experience: "placement",
+        url: "/knowledge/notes/atlas/versions/v1#placement",
+      };
+      const digests = await Promise.all(
+        choices.map(async (text) =>
+          Array.from(
+            new Uint8Array(
+              await crypto.subtle.digest(
+                "SHA-256",
+                new TextEncoder().encode(
+                  JSON.stringify(["decision", "user", text]),
+                ),
+              ),
+            ),
+            (b) => b.toString(16).padStart(2, "0"),
+          ).join(""),
+        ),
+      );
+      await runInDurableObject(stub, async (instance) => {
+        const { impl } = instance as unknown as {
+          impl: { storage: { workWikiReads: { put(row: object): void } } };
+        };
+        impl.storage.workWikiReads.put({
+          chat,
+          from: 8,
+          through: 9,
+          query: { scenes: ["地図"], topics: ["字幕"] },
+          signature: "b".repeat(64),
+          material: {
+            status: "未整理",
+            source: materialSource,
+            text: choices.join("\n"),
+            parts: choices.map((_, i) => ({
+              key: "choice-" + i,
+              kind: "decision",
+              actor: "user",
+              ref: "ref-" + i,
+              hash: digests[i],
+            })),
+          },
+        });
+      });
+      const copy = (sequence: number, text: string) => ({
+        ...shape,
+        instructionSequence: sequence + 1,
+        messageSequences: [sequence],
+        markdown: text,
+        experiences: [
+          {
+            ref: "copy",
+            parts: [
+              {
+                key: "copy",
+                kind: "decision",
+                actor: "user",
+                text,
+                search: text,
+                start: 0,
+                end: text.length,
+                sources: [
+                  {
+                    kind: "message",
+                    ref: String(sequence),
+                    start: 0,
+                    end: text.length,
+                  },
+                ],
+              },
+            ],
+            topics: [],
+          },
+        ],
+      });
+      expect(
+        await stub.freezeOwnerWorkNote(owner, chat, copy(8, quote)),
+      ).toMatchObject({
+        experiences: [
+          {
+            parts: [
+              { sources: [{ kind: "recent", part: "choice-1", ref: "ref-1" }] },
+            ],
+          },
+        ],
+      });
+      await seedHistory(workspaceId, chat, [
+        {
+          ...historyMessage(chat, 10, wikiText),
+          author: { type: "agent", id: "agent", name: "Agent" },
+        },
+        { ...historyMessage(chat, 11, instruction), author },
+      ]);
+      const section = JSON.stringify(["atlas", "placement"]);
+      await runInDurableObject(stub, async (instance) => {
+        const { impl } = instance as unknown as {
+          impl: { storage: { workWikiReads: { put(row: object): void } } };
+        };
+        impl.storage.workWikiReads.put({
+          chat,
+          from: 10,
+          through: 11,
+          query: { scenes: ["地図"], topics: ["字幕"] },
+          signature: "c".repeat(64),
+          material: { source: materialSource, section, text: wikiText },
+        });
+      });
+      const fromMessage = copy(10, wikiText);
+      const explicit = {
+        ...fromMessage,
+        experiences: fromMessage.experiences.map(exp => ({
+          ...exp,
+          parts: exp.parts.map(p => ({
+            ...p,
+            sources: [{kind:"wiki", ref:section, section, dependencies:[{note:"atlas",version:"v1"}]}],
+          })),
+        })),
+      };
+      const expected = {kind:"wiki", section, quote:{note:"atlas",version:"v1",experience:"placement"}};
+      for (const proposal of [fromMessage, explicit]) {
+        expect(await stub.freezeOwnerWorkNote(owner, chat, proposal)).toMatchObject({
+          experiences: [{parts:[{sources:[expected]}]}],
+        });
+      }
     } finally {
       workspace[Symbol.dispose]();
       session.api[Symbol.dispose]();

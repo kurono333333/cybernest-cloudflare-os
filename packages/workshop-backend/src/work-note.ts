@@ -34,7 +34,41 @@ export type FixedWorkNote = {
   messages: { ref: string; role: "user" | "assistant"; text: string; replyTo?: string }[];
   artifacts: { ref: string; version: string; location: string; text: string; image?: {mimeType:string;sha256:string;region:ImageRegion} }[];
 };
-export type WorkWikiUse = {query:{scenes:string[];topics:string[]};signature:string;material?:{source:{note:string;version:string;experience:string;url:string};text?:string;section?:string;status?:string;parts?:{key:string;kind:string;actor:string;ref:string}[]}};
+export type WorkWikiUse = {query:{scenes:string[];topics:string[]};signature:string;material?:{source:{note:string;version:string;experience:string;url:string};text?:string;section?:string;status?:string;parts?:{key:string;kind:string;actor:string;ref:string;hash?:string}[]}};
+export function workWikiQuote(
+  material: NonNullable<WorkWikiUse["material"]>,
+  part: { kind: string; actor: string; text: string },
+  hash: string,
+): Record<string, unknown> | undefined {
+  if (!material.text?.includes(part.text)) return;
+  const { note, version, experience } = material.source;
+  if (material.section)
+    return {
+      kind: "wiki",
+      ref: material.section,
+      section: material.section,
+      dependencies: [{ note, version }],
+      quote: { note, version, experience, hash },
+    };
+  const lines = material.text.split("\n");
+  const cited = material.parts?.find((p, i) => {
+    if (p.kind !== part.kind || p.actor !== part.actor) return false;
+    if (p.hash !== undefined) return p.hash === hash;
+    // Older reads have no hash. Unambiguous original line boundaries can still identify a quote.
+    return material.parts?.length === 1
+      ? material.text === part.text
+      : material.parts?.length === lines.length && lines[i] === part.text;
+  });
+  if (cited)
+    return {
+      kind: "recent",
+      note,
+      version,
+      experience,
+      part: cited.key,
+      ref: cited.ref,
+    };
+}
 export type WorkWikiRead = WorkWikiUse & { chat: number; from: number; through?: number };
 export type WorkWikiRange = { from: number; through: number; retained?: Map<number,string[]> };
 export function visibleWorkWikiMessage(

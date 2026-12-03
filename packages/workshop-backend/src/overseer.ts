@@ -86,7 +86,7 @@ import {
   type CreationApproval,
   type GadgetExportFormat,
 } from "@gadgets/workshop-shared/api";
-import { decodeWorkNoteProposal, isUnquotedDirective, type FixedWorkNote, type WorkNoteSaved, type WorkWikiUse, type WorkWikiRange, readableWorkWikiMessage, workWikiMessages } from "./work-note.js";
+import { decodeWorkNoteProposal, isUnquotedDirective, type FixedWorkNote, type WorkNoteSaved, type WorkWikiUse, type WorkWikiRange, workWikiQuote, readableWorkWikiMessage, workWikiMessages } from "./work-note.js";
 import { isTextLikeAttachmentMimeType } from "@gadgets/workshop-shared/api";
 import { buildBoundedChatHistoryPage } from "./chat-history-limits.js";
 import {
@@ -10297,6 +10297,11 @@ export class OverseerDurableObject extends DurableObject<Cloudflare.Env> {
       const entry=exp as {parts:{text:string;kind:string;actor:string;sources:Record<string,unknown>[]}[]};
       for(const part of entry.parts){
         const sources:Record<string,unknown>[]=[];
+        let hash: string | undefined;
+        const partHash = async () => {
+          const bytes = new TextEncoder().encode(JSON.stringify([part.kind, part.actor, part.text]));
+          return hash ??= new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)).toHex();
+        };
         for(const src of part.sources){
           if(src.kind==="recent"){
             const seen=uses.some(({material:m})=>m && m.source.note===src.note && m.source.version===src.version &&
@@ -10304,20 +10309,49 @@ export class OverseerDurableObject extends DurableObject<Cloudflare.Env> {
             if(!seen)throw new Error("Manager Knowledge invalid_input.");
           }
           if(src.kind==="wiki"){
-            const seen=uses.some(({material:m})=>m && m.section===src.section && m.text?.includes(part.text) &&
-              Array.isArray(src.dependencies) && src.dependencies.some(d=>d?.note===m.source.note && d.version===m.source.version));
-            if(!seen)throw new Error("Manager Knowledge invalid_input.");
-          }
-          const assistant=src.kind==="message" && messages.find(m=>m.ref===src.ref && m.role==="assistant");
-          const observed=assistant && uses.filter(u=>u.from<=Number(assistant.ref));
-          if(observed && observed.length){
-            const copy=observed.map(u=>u.material).find(m=>m?.text?.includes(part.text) && m.parts?.some(p=>p.kind===part.kind && p.actor===part.actor));
-            const cited=copy?.parts?.find(p=>p.kind===part.kind && p.actor===part.actor);
-            if(copy && cited){
-              sources.push({kind:"recent",ref:cited.ref,note:copy.source.note,version:copy.source.version,experience:copy.source.experience,part:cited.key});
+            const material = uses.find(({material:m})=>m && m.section===src.section && m.text?.includes(part.text) &&
+              Array.isArray(src.dependencies) && src.dependencies.some(d=>d?.note===m.source.note && d.version===m.source.version))?.material;
+            if (!material) throw new Error("Manager Knowledge invalid_input.");
+            if (part.actor !== "unknown" || src.quote) {
+              const {note, version, experience} = material.source;
+              sources.push({...src, quote:{note, version, experience, hash:await partHash()}});
               continue;
             }
-            if(part.sources.some(s=>s.kind==="wiki" || s.kind==="recent") || expired.some(r=>r.from<=Number(assistant.ref) && Number(assistant.ref)<=r.through))continue;
+          }
+          const assistant=src.kind==="message" && messages.find(m=>m.ref===src.ref && m.role==="assistant");
+          if (assistant) {
+            const sequence = Number(assistant.ref);
+            const observed = uses.filter(
+              (u) =>
+                u.from <= sequence &&
+                (u.through === undefined || sequence <= u.through),
+            );
+            if (
+              observed.length &&
+              part.sources.some((s) => s.kind === "wiki" || s.kind === "recent")
+            )
+              continue;
+            const matching = observed.flatMap((u) =>
+              u.material?.text?.includes(part.text) ? [u.material] : [],
+            );
+            if (matching.length) {
+              const digest = await partHash();
+              const quotes = matching
+                .map((m) => workWikiQuote(m, part, digest))
+                .filter((q) => q !== undefined);
+              if (
+                quotes.length &&
+                quotes.every(
+                  (q) => JSON.stringify(q) === JSON.stringify(quotes[0]),
+                )
+              )
+                sources.push(quotes[0]!);
+              continue;
+            }
+            if (
+              expired.some((r) => r.from <= sequence && sequence <= r.through)
+            )
+              continue;
           }
           sources.push(src);
         }
