@@ -949,29 +949,30 @@ describe("Cybernest Manager runtime", () => {
           ).join(""),
         ),
       );
-      await runInDurableObject(stub, async (instance) => {
-        const { impl } = instance as unknown as {
-          impl: { storage: { workWikiReads: { put(row: object): void } } };
-        };
-        impl.storage.workWikiReads.put({
-          chat,
-          from: 8,
-          through: 9,
-          query: { scenes: ["地図"], topics: ["字幕"] },
-          signature: "b".repeat(64),
-          material: {
-            status: "未整理",
-            source: materialSource,
-            text: choices.join("\n"),
-            parts: choices.map((_, i) => ({
-              key: "choice-" + i,
-              kind: "decision",
-              actor: "user",
-              ref: "ref-" + i,
-              hash: digests[i],
-            })),
-          },
+      const rememberRead = (from: number, signature: string, material: object) =>
+        runInDurableObject(stub, async (instance) => {
+          const { impl } = instance as unknown as {
+            impl: { storage: { workWikiReads: { put(row: object): void } } };
+          };
+          impl.storage.workWikiReads.put({
+            chat,
+            from,
+            through: from + 1,
+            query: { scenes: ["地図"], topics: ["字幕"] },
+            signature: signature.repeat(64),
+            material,
+          });
         });
+      const recent = { status: "未整理", source: materialSource, text: choices.join("\n") };
+      const parts = choices.map((_, i) => ({
+        key: "choice-" + i,
+        kind: "decision",
+        actor: "user",
+        ref: "ref-" + i,
+      }));
+      await rememberRead(8, "b", {
+        ...recent,
+        parts: parts.map((part, i) => ({ ...part, hash: digests[i] })),
       });
       const copy = (sequence: number, text: string) => ({
         ...shape,
@@ -1023,36 +1024,43 @@ describe("Cybernest Manager runtime", () => {
         { ...historyMessage(chat, 11, instruction), author },
       ]);
       const section = JSON.stringify(["atlas", "placement"]);
-      await runInDurableObject(stub, async (instance) => {
-        const { impl } = instance as unknown as {
-          impl: { storage: { workWikiReads: { put(row: object): void } } };
-        };
-        impl.storage.workWikiReads.put({
-          chat,
-          from: 10,
-          through: 11,
-          query: { scenes: ["地図"], topics: ["字幕"] },
-          signature: "c".repeat(64),
-          material: { source: materialSource, section, text: wikiText },
-        });
-      });
+      await rememberRead(10, "c", { source: materialSource, section, text: wikiText });
       const fromMessage = copy(10, wikiText);
       const explicit = {
         ...fromMessage,
-        experiences: fromMessage.experiences.map(exp => ({
+        experiences: fromMessage.experiences.map((exp) => ({
           ...exp,
-          parts: exp.parts.map(p => ({
+          parts: exp.parts.map((p) => ({
             ...p,
-            sources: [{kind:"wiki", ref:section, section, dependencies:[{note:"atlas",version:"v1"}]}],
+            sources: [
+              { kind: "wiki", ref: section, section, dependencies: [{ note: "atlas", version: "v1" }] },
+            ],
           })),
         })),
       };
-      const expected = {kind:"wiki", section, quote:{note:"atlas",version:"v1",experience:"placement"}};
+      const expected = {
+        kind: "wiki",
+        section,
+        quote: { note: "atlas", version: "v1", experience: "placement" },
+      };
       for (const proposal of [fromMessage, explicit]) {
         expect(await stub.freezeOwnerWorkNote(owner, chat, proposal)).toMatchObject({
-          experiences: [{parts:[{sources:[expected]}]}],
+          experiences: [{ parts: [{ sources: [expected] }] }],
         });
       }
+      await seedHistory(workspaceId, chat, [
+        { ...historyMessage(chat, 12, quote), author: { type: "agent", id: "agent", name: "Agent" } },
+        { ...historyMessage(chat, 13, instruction), author },
+      ]);
+      await rememberRead(12, "d", { ...recent, parts });
+      const legacy = copy(12, quote);
+      expect(await stub.freezeOwnerWorkNote(owner, chat, legacy)).toMatchObject({
+        experiences: [{ parts: [{ sources: [{ kind: "recent", part: "choice-1", ref: "ref-1" }] }] }],
+      });
+      await rememberRead(12, "e", { ...recent, source: { ...materialSource, note: "other-atlas" }, parts });
+      await expect(async () => await stub.freezeOwnerWorkNote(owner, chat, legacy)).rejects.toThrow(
+        /invalid_input/,
+      );
     } finally {
       workspace[Symbol.dispose]();
       session.api[Symbol.dispose]();

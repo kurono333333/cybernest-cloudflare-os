@@ -86,7 +86,7 @@ import {
   type CreationApproval,
   type GadgetExportFormat,
 } from "@gadgets/workshop-shared/api";
-import { decodeWorkNoteProposal, isUnquotedDirective, type FixedWorkNote, type WorkNoteSaved, type WorkWikiUse, type WorkWikiRange, workWikiQuote, readableWorkWikiMessage, workWikiMessages } from "./work-note.js";
+import { decodeWorkNoteProposal, isUnquotedDirective, type FixedWorkNote, type WorkNoteSaved, type WorkWikiUse, type WorkWikiRange, type WorkNotePart, bindWorkNoteSources, readableWorkWikiMessage, workWikiMessages } from "./work-note.js";
 import { isTextLikeAttachmentMimeType } from "@gadgets/workshop-shared/api";
 import { buildBoundedChatHistoryPage } from "./chat-history-limits.js";
 import {
@@ -10287,78 +10287,16 @@ export class OverseerDurableObject extends DurableObject<Cloudflare.Env> {
       }
     }
     const scope=JSON.stringify([ownerId,this.ctx.id.toString(),chat]);
-    const sourceSpans=proposal.experiences.map((item)=>{
-      if (!item || typeof item!=="object" || !("parts" in item) || !Array.isArray(item.parts)) throw new Error("Manager Knowledge invalid_input.");
-      return item.parts.map((part:Record<string,unknown>)=>[part.kind,part.sources]);
-    });
-    const expired=messages.some(m=>m.role==="assistant")?await this.impl.workWikiRanges(chat):[];
-    const uses=[...this.impl.storage.workWikiReads.list({prefix:chatKeyPrefix(chat)})];
-    for(const exp of proposal.experiences){
-      const entry=exp as {parts:{text:string;kind:string;actor:string;sources:Record<string,unknown>[]}[]};
-      for(const part of entry.parts){
-        const sources:Record<string,unknown>[]=[];
-        let hash: string | undefined;
-        const partHash = async () => {
-          const bytes = new TextEncoder().encode(JSON.stringify([part.kind, part.actor, part.text]));
-          return hash ??= new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)).toHex();
-        };
-        for(const src of part.sources){
-          if(src.kind==="recent"){
-            const seen=uses.some(({material:m})=>m && m.source.note===src.note && m.source.version===src.version &&
-              m.source.experience===src.experience && m.parts?.some(p=>p.key===src.part && p.ref===src.ref));
-            if(!seen)throw new Error("Manager Knowledge invalid_input.");
-          }
-          if(src.kind==="wiki"){
-            const material = uses.find(({material:m})=>m && m.section===src.section && m.text?.includes(part.text) &&
-              Array.isArray(src.dependencies) && src.dependencies.some(d=>d?.note===m.source.note && d.version===m.source.version))?.material;
-            if (!material) throw new Error("Manager Knowledge invalid_input.");
-            if (part.actor !== "unknown" || src.quote) {
-              const {note, version, experience} = material.source;
-              sources.push({...src, quote:{note, version, experience, hash:await partHash()}});
-              continue;
-            }
-          }
-          const assistant=src.kind==="message" && messages.find(m=>m.ref===src.ref && m.role==="assistant");
-          if (assistant) {
-            const sequence = Number(assistant.ref);
-            const observed = uses.filter(
-              (u) =>
-                u.from <= sequence &&
-                (u.through === undefined || sequence <= u.through),
-            );
-            if (
-              observed.length &&
-              part.sources.some((s) => s.kind === "wiki" || s.kind === "recent")
-            )
-              continue;
-            const matching = observed.flatMap((u) =>
-              u.material?.text?.includes(part.text) ? [u.material] : [],
-            );
-            if (matching.length) {
-              const digest = await partHash();
-              const quotes = matching
-                .map((m) => workWikiQuote(m, part, digest))
-                .filter((q) => q !== undefined);
-              if (
-                quotes.length &&
-                quotes.every(
-                  (q) => JSON.stringify(q) === JSON.stringify(quotes[0]),
-                )
-              )
-                sources.push(quotes[0]!);
-              continue;
-            }
-            if (
-              expired.some((r) => r.from <= sequence && sequence <= r.through)
-            )
-              continue;
-          }
-          sources.push(src);
-        }
-        if(!sources.length)throw new Error("Manager Knowledge invalid_input.");
-        part.sources=sources;
+    const partsByExperience = proposal.experiences.map((item) => {
+      if (!item || typeof item !== "object" || !("parts" in item) || !Array.isArray(item.parts)) {
+        throw new Error("Manager Knowledge invalid_input.");
       }
-    }
+      return item.parts as WorkNotePart[];
+    });
+    const sourceSpans = partsByExperience.map((parts) => parts.map((p) => [p.kind, p.sources]));
+    const expired = messages.some((m) => m.role === "assistant") ? await this.impl.workWikiRanges(chat) : [];
+    const reads = [...this.impl.storage.workWikiReads.list({ prefix: chatKeyPrefix(chat) })];
+    await bindWorkNoteSources(partsByExperience.flat(), messages, reads, expired);
     const intent=JSON.stringify([scope,proposal.mode??"save",proposal.correction??null,proposal.review??null,selected.filter(s=>s!==directive.sequence),sourceSpans,selectors,proposal.separate?directive.sequence:null]);
     const outbox=this.impl.storage.workNoteOutbox;
     for (const item of outbox.list({prefix:chatKeyPrefix(chat)})) {

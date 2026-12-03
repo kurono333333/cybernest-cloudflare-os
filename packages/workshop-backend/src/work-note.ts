@@ -35,9 +35,20 @@ export type FixedWorkNote = {
   artifacts: { ref: string; version: string; location: string; text: string; image?: {mimeType:string;sha256:string;region:ImageRegion} }[];
 };
 export type WorkWikiUse = {query:{scenes:string[];topics:string[]};signature:string;material?:{source:{note:string;version:string;experience:string;url:string};text?:string;section?:string;status?:string;parts?:{key:string;kind:string;actor:string;ref:string;hash?:string}[]}};
-export function workWikiQuote(
-  material: NonNullable<WorkWikiUse["material"]>,
-  part: { kind: string; actor: string; text: string },
+export type WorkNotePart = {
+  text: string;
+  kind: string;
+  actor: string;
+  sources: Record<string, unknown>[];
+};
+type WikiMaterial = NonNullable<WorkWikiUse["material"]>;
+function quoteOrigin(material: WikiMaterial, hash: string) {
+  const { note, version, experience } = material.source;
+  return { note, version, experience, hash };
+}
+function workWikiQuote(
+  material: WikiMaterial,
+  part: WorkNotePart,
   hash: string,
 ): Record<string, unknown> | undefined {
   if (!material.text?.includes(part.text)) return;
@@ -48,7 +59,7 @@ export function workWikiQuote(
       ref: material.section,
       section: material.section,
       dependencies: [{ note, version }],
-      quote: { note, version, experience, hash },
+      quote: quoteOrigin(material, hash),
     };
   const lines = material.text.split("\n");
   const cited = material.parts?.find((p, i) => {
@@ -69,8 +80,76 @@ export function workWikiQuote(
       ref: cited.ref,
     };
 }
+
 export type WorkWikiRead = WorkWikiUse & { chat: number; from: number; through?: number };
 export type WorkWikiRange = { from: number; through: number; retained?: Map<number,string[]> };
+/** Bind each cited passage to the material the OS actually supplied in this chat. */
+export async function bindWorkNoteSources(
+  parts: readonly WorkNotePart[],
+  messages: FixedWorkNote["messages"],
+  reads: readonly WorkWikiRead[],
+  expired: readonly WorkWikiRange[],
+): Promise<void> {
+  const assistantRefs = new Set(messages.filter((m) => m.role === "assistant").map((m) => m.ref));
+  const materials = reads.flatMap((r) => (r.material ? [r.material] : []));
+  for (const part of parts) {
+    const sources: WorkNotePart["sources"] = [];
+    const explicit = part.sources.some((s) => s.kind === "wiki" || s.kind === "recent");
+    let hash: string | undefined;
+    const partHash = async () => {
+      if (hash === undefined) {
+        const bytes = new TextEncoder().encode(JSON.stringify([part.kind, part.actor, part.text]));
+        hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)).toHex();
+      }
+      return hash;
+    };
+    for (const src of part.sources) {
+      if (src.kind === "recent") {
+        const seen = materials.some(
+          (m) =>
+            m.source.note === src.note &&
+            m.source.version === src.version &&
+            m.source.experience === src.experience &&
+            m.parts?.some((p) => p.key === src.part && p.ref === src.ref),
+        );
+        if (!seen) throw new Error("Manager Knowledge invalid_input.");
+      } else if (src.kind === "wiki") {
+        const dependencies = src.dependencies;
+        const material = materials.find(
+          (m) =>
+            m.section === src.section &&
+            m.text?.includes(part.text) &&
+            Array.isArray(dependencies) &&
+            dependencies.some((d) => d?.note === m.source.note && d.version === m.source.version),
+        );
+        if (!material) throw new Error("Manager Knowledge invalid_input.");
+        if (part.actor !== "unknown" || src.quote) {
+          sources.push({ ...src, quote: quoteOrigin(material, await partHash()) });
+          continue;
+        }
+      } else if (src.kind === "message" && typeof src.ref === "string" && assistantRefs.has(src.ref)) {
+        const sequence = Number(src.ref);
+        const observed = reads.filter(
+          (r) => r.from <= sequence && (r.through === undefined || sequence <= r.through),
+        );
+        if (observed.length && explicit) continue;
+        const matching = observed.flatMap((r) => (r.material?.text?.includes(part.text) ? [r.material] : []));
+        if (matching.length) {
+          const digest = await partHash();
+          const quotes = matching.map((m) => workWikiQuote(m, part, digest)).filter((q) => q !== undefined);
+          const first = quotes[0];
+          if (first && quotes.every((q) => JSON.stringify(q) === JSON.stringify(first))) sources.push(first);
+          continue;
+        }
+        if (expired.some((r) => r.from <= sequence && sequence <= r.through)) continue;
+      }
+      sources.push(src);
+    }
+    if (!sources.length) throw new Error("Manager Knowledge invalid_input.");
+    part.sources = sources;
+  }
+}
+
 export function visibleWorkWikiMessage(
   message: { sequence: number; type: string; author?: { type: string } },
   ranges: readonly WorkWikiRange[],
