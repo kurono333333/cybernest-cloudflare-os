@@ -17,6 +17,7 @@ import {
 } from "@gadgets/workshop-shared/api";
 import type { ChatGatewayRpcTarget } from "@gadgets/workshop-shared/external-message-gateway";
 import { describe, expect, inject, it, vi } from "vitest";
+import { bindWorkNoteSources, type WorkNotePart, type WorkWikiRead } from "../src/work-note.js";
 import { SITE_LOGO_PATH } from "../src/site-logo.js";
 import server from "../src/server";
 import type { CompactionCheckpoint } from "../src/agent";
@@ -1067,6 +1068,58 @@ describe("Cybernest Manager runtime", () => {
       session.socket?.close();
     }
   });
+
+  it.each([true, false])(
+    "requires a specific recent passage when two parts quote the same words (hashes %s)",
+    async (hashed) => {
+      const text = "字幕を下に置いた。";
+      const hash = new Uint8Array(
+        await crypto.subtle.digest(
+          "SHA-256",
+          new TextEncoder().encode(JSON.stringify(["decision", "user", text])),
+        ),
+      ).toHex();
+      const source = { note: "atlas", version: "v1", experience: "caption", url: "/notes/atlas" };
+      const materialParts = ["copied", "independent"].map((key) => ({
+        key,
+        kind: "decision",
+        actor: "user",
+        ref: "ref-" + key,
+        ...(hashed ? { hash } : {}),
+      }));
+      const makeRead = (parts: typeof materialParts, content: string): WorkWikiRead => ({
+        chat: 1,
+        from: 1,
+        query: { scenes: ["地図"], topics: ["字幕"] },
+        signature: hash,
+        material: { status: "未整理", source, text: content, parts },
+      });
+      const message = { kind: "message", ref: "2", start: 0, end: text.length };
+      const bind = async (reads: WorkWikiRead[], sources: WorkNotePart["sources"] = [message]) => {
+        const part = { kind: "decision", actor: "user", text, sources };
+        await bindWorkNoteSources([part], [{ role: "assistant", ref: "2", text }], reads, []);
+        return part.sources;
+      };
+      const explicit = {
+        kind: "recent",
+        note: source.note,
+        version: source.version,
+        experience: source.experience,
+        part: "independent",
+        ref: "ref-independent",
+      };
+      const duplicate = makeRead(materialParts, [text, text].join("\n"));
+      const unique = makeRead([materialParts[1]!], text);
+      await expect(bind([duplicate])).rejects.toThrow("Manager Knowledge invalid_input.");
+      await expect(bind([unique, duplicate])).rejects.toThrow("Manager Knowledge invalid_input.");
+      expect(await bind([duplicate], [message, explicit])).toEqual([explicit]);
+      expect(await bind([unique, unique])).toEqual([explicit]);
+      if (!hashed) {
+        const unaligned = makeRead(materialParts, [text, "過去の作業メモ", text].join("\n"));
+        await expect(bind([unique, unaligned])).rejects.toThrow("Manager Knowledge invalid_input.");
+      }
+    },
+  );
 
   it("keeps native checkpoint pages intact while paging backward", async () => {
     const id = managerId();

@@ -46,39 +46,45 @@ function quoteOrigin(material: WikiMaterial, hash: string) {
   const { note, version, experience } = material.source;
   return { note, version, experience, hash };
 }
-function workWikiQuote(
+function workWikiQuotes(
   material: WikiMaterial,
   part: WorkNotePart,
   hash: string,
-): Record<string, unknown> | undefined {
-  if (!material.text?.includes(part.text)) return;
+): Record<string, unknown>[] | undefined {
   const { note, version, experience } = material.source;
-  if (material.section)
-    return {
-      kind: "wiki",
-      ref: material.section,
-      section: material.section,
-      dependencies: [{ note, version }],
-      quote: quoteOrigin(material, hash),
-    };
-  const lines = material.text.split("\n");
-  const cited = material.parts?.find((p, i) => {
-    if (p.kind !== part.kind || p.actor !== part.actor) return false;
-    if (p.hash !== undefined) return p.hash === hash;
-    // Older reads have no hash. Unambiguous original line boundaries can still identify a quote.
-    return material.parts?.length === 1
-      ? material.text === part.text
-      : material.parts?.length === lines.length && lines[i] === part.text;
-  });
-  if (cited)
-    return {
+  if (material.section) {
+    return [
+      {
+        kind: "wiki",
+        ref: material.section,
+        section: material.section,
+        dependencies: [{ note, version }],
+        quote: quoteOrigin(material, hash),
+      },
+    ];
+  }
+
+  const parts = material.parts;
+  if (!parts?.length) return;
+  const lines = material.text?.split("\n");
+  const quotes = [];
+  for (const [index, candidate] of parts.entries()) {
+    if (candidate.kind !== part.kind || candidate.actor !== part.actor) continue;
+    if (candidate.hash === undefined) {
+      // Legacy reads only identify individual parts when their original line boundaries survive.
+      if (parts.length > 1 && parts.length !== lines?.length) return;
+      if ((parts.length === 1 ? material.text : lines?.[index]) !== part.text) continue;
+    } else if (candidate.hash !== hash) continue;
+    quotes.push({
       kind: "recent",
       note,
       version,
       experience,
-      part: cited.key,
-      ref: cited.ref,
-    };
+      part: candidate.key,
+      ref: candidate.ref,
+    });
+  }
+  return quotes;
 }
 
 export type WorkWikiRead = WorkWikiUse & { chat: number; from: number; through?: number };
@@ -136,9 +142,14 @@ export async function bindWorkNoteSources(
         const matching = observed.flatMap((r) => (r.material?.text?.includes(part.text) ? [r.material] : []));
         if (matching.length) {
           const digest = await partHash();
-          const quotes = matching.map((m) => workWikiQuote(m, part, digest)).filter((q) => q !== undefined);
-          const first = quotes[0];
-          if (first && quotes.every((q) => JSON.stringify(q) === JSON.stringify(first))) sources.push(first);
+          const candidates = matching.map((m) => workWikiQuotes(m, part, digest));
+          const first = candidates.find((group) => group?.length)?.[0];
+          if (
+            first &&
+            candidates.every((group) => group?.every((q) => JSON.stringify(q) === JSON.stringify(first)))
+          ) {
+            sources.push(first);
+          }
           continue;
         }
         if (expired.some((r) => r.from <= sequence && sequence <= r.through)) continue;
