@@ -28,9 +28,6 @@ type ManagerKnowledgeUser = {
   ensureCybernestManager(managerId: string): Promise<void>;
   whoamiIfExists(): Promise<{ type: "user"; name: string; id: string } | null>;
   ensureKnowledgeAccount(capability: ManagerKnowledgeCapability): Promise<void>;
-  ensureManagerKnowledgeGoldPageRoles(
-    controller: ReturnType<typeof goldPageController>["controller"],
-  ): Promise<void>;
   createAccount(
     username: string,
     displayName: string,
@@ -68,38 +65,6 @@ type CapabilityFactory = {
   captureBridgeEnsure(managerId: string): Promise<string | null>;
   resetAccountCreations(): Promise<void>;
   readAccountCreations(): Promise<number>;
-  readGoldRoleStateForTest(managerId: string): Promise<{
-    goldJobRole: "absent" | "installed";
-    goldPageRole: "absent" | "installed";
-    pageSlotEvents: string[];
-    jobSlotEvents: string[];
-  }>;
-};
-
-const goldPageController = (managerId: string, contract: string = GOLD_PAGE_CONTROL_CONTRACT) => {
-  const assertedManagerIds: string[] = [];
-  const controller = new NativeRpcStub({
-    assertBoundTo: async (requestedManagerId) => {
-      assertedManagerIds.push(requestedManagerId);
-      if (requestedManagerId !== managerId)
-        throw new Error("Controller is bound to another Manager.");
-      // The job-contract value is intentional in the foreign-marker case.
-      return contract as typeof GOLD_PAGE_CONTROL_CONTRACT;
-    },
-    inspectPage: async () => {
-      throw new Error("Unexpected page inspection during role installation.");
-    },
-    admitPageAction: async () => {
-      throw new Error("Unexpected page action during role installation.");
-    },
-    editPage: async () => {
-      throw new Error("Unexpected page edit during role installation.");
-    },
-    requestProtectionReleaseAndCleanReplacement: async () => {
-      throw new Error("Unexpected page replacement during role installation.");
-    },
-  });
-  return { controller, assertedManagerIds };
 };
 
 class RecordingConnectedAccountsSubscriber extends RpcTarget {
@@ -185,52 +150,6 @@ const hasManagerKnowledgeGoldPageRoleApi = async (
     (instance) =>
       typeof Reflect.get(instance, "ensureManagerKnowledgeGoldPageRoles") === "function",
   );
-
-const connectRecordingKnowledgeAccount = async (
-  user: DurableObjectStub<ManagerKnowledgeUser>,
-  managerId: string,
-): Promise<void> => {
-  await seedProofBackedManagerForTest(user, managerId);
-  await user.connectAccount("custom");
-  await runInDurableObject(user, async (instance) => {
-    const target = instance as unknown as ManagerKnowledgeUser & {
-      ctx: {
-        exports: {
-          ManagerKnowledgeTestCapability(input: {
-            props: { managerId: string };
-          }): ManagerKnowledgeCapability;
-          ManagerKnowledgeTestAccount(input: {
-            props: { capability: ManagerKnowledgeCapability };
-          }): {
-            describe(): Promise<{
-              displayName: string;
-              avatar: { url: string };
-              singleton: { tsType: string };
-            }>;
-          };
-        };
-      };
-    };
-    const capability = target.ctx.exports.ManagerKnowledgeTestCapability({
-      props: { managerId },
-    });
-    const account = target.ctx.exports.ManagerKnowledgeTestAccount({
-      props: { capability },
-    });
-    const description = await account.describe();
-    await target.putConnectedAccount({
-      id: 0,
-      account,
-      description: {
-        displayName: description.displayName,
-        url: "knowledge://test",
-        singleton: description.singleton,
-      },
-      vendorId: "custom",
-      autoProvisioned: true,
-    });
-  });
-};
 
 describe("Cybernest Manager Knowledge bridge", () => {
   it("fails closed for missing or profile-only state without changing either one", async () => {
@@ -370,83 +289,12 @@ describe("Cybernest Manager Knowledge bridge", () => {
     }
   });
 
-  it("rejects a Gold job controller at the page-role boundary without touching either role slot", async () => {
+  it("keeps retired publishing roles off a proof-backed Manager's User object", async () => {
     const managerId = crypto.randomUUID();
-    const userNamespace = (
-      exports as unknown as {
-        UserDurableObject: DurableObjectNamespace<ManagerKnowledgeUser>;
-      }
-    ).UserDurableObject;
-    const user = userNamespace.get(userNamespace.idFromName(managerId));
-    const factory = capabilityFactory();
-    const controller = goldPageController(managerId, GOLD_CONTROL_CONTRACT);
-    await connectRecordingKnowledgeAccount(user, managerId);
-    const before = await userKnowledgeStorageSnapshot(user);
-
-    try {
-      expect(await hasManagerKnowledgeGoldPageRoleApi(user)).toBe(true);
-      await expect(user.ensureManagerKnowledgeGoldPageRoles(controller.controller)).rejects.toThrow(
-        "Manager Knowledge integrity_failure: incompatible Gold controller contract.",
-      );
-
-      expect(controller.assertedManagerIds).toEqual([managerId]);
-      await expect(factory.readGoldRoleStateForTest(managerId)).resolves.toEqual({
-        goldJobRole: "absent",
-        goldPageRole: "absent",
-        pageSlotEvents: [],
-        jobSlotEvents: [],
-      });
-      await expect(userKnowledgeStorageSnapshot(user)).resolves.toEqual(before);
-    } finally {
-      controller.controller[Symbol.dispose]();
-    }
-  });
-
-  it("installs, reads back, and reuses the separate page-role slot on retry", async () => {
-    const managerId = crypto.randomUUID();
-    const userNamespace = (
-      exports as unknown as {
-        UserDurableObject: DurableObjectNamespace<ManagerKnowledgeUser>;
-      }
-    ).UserDurableObject;
-    const user = userNamespace.get(userNamespace.idFromName(managerId));
-    const factory = capabilityFactory();
-    const controller = goldPageController(managerId);
-    await connectRecordingKnowledgeAccount(user, managerId);
-    const before = await userKnowledgeStorageSnapshot(user);
-
-    try {
-      expect(await hasManagerKnowledgeGoldPageRoleApi(user)).toBe(true);
-      await user.ensureManagerKnowledgeGoldPageRoles(controller.controller);
-
-      await expect(factory.readGoldRoleStateForTest(managerId)).resolves.toEqual({
-        goldJobRole: "absent",
-        goldPageRole: "installed",
-        pageSlotEvents: ["inspect:" + managerId, "install:" + managerId, "inspect:" + managerId],
-        jobSlotEvents: [],
-      });
-      expect(controller.assertedManagerIds.length).toBeGreaterThan(0);
-      expect(controller.assertedManagerIds.every((id) => id === managerId)).toBe(true);
-      await expect(userKnowledgeStorageSnapshot(user)).resolves.toEqual(before);
-
-      await user.ensureManagerKnowledgeGoldPageRoles(controller.controller);
-
-      await expect(factory.readGoldRoleStateForTest(managerId)).resolves.toEqual({
-        goldJobRole: "absent",
-        goldPageRole: "installed",
-        pageSlotEvents: [
-          "inspect:" + managerId,
-          "install:" + managerId,
-          "inspect:" + managerId,
-          "inspect:" + managerId,
-          "inspect:" + managerId,
-        ],
-        jobSlotEvents: [],
-      });
-      await expect(userKnowledgeStorageSnapshot(user)).resolves.toEqual(before);
-    } finally {
-      controller.controller[Symbol.dispose]();
-    }
+    const ns = (exports as unknown as {UserDurableObject: DurableObjectNamespace<ManagerKnowledgeUser>}).UserDurableObject;
+    const user = ns.get(ns.idFromName(managerId));
+    await seedProofBackedManagerForTest(user, managerId);
+    expect(await hasManagerKnowledgeGoldPageRoleApi(user)).toBe(false);
   });
 
   it("keeps ensure fail-closed for missing, invalid, or unreadable User state", async () => {

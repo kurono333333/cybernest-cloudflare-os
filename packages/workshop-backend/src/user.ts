@@ -112,66 +112,24 @@ type ManagerKnowledgeAccountStub = {
     writer: ManagerKnowledgeBronzeWriter,
     sourceReader: ManagerKnowledgeSourceReader,
   ): Promise<void>;
-  inspectGoldRole(managerId: string): Promise<"absent" | "installed" | "incompatible">;
-  installGoldRole(managerId: string, controller: ManagerKnowledgeGoldController): Promise<void>;
-  inspectGoldPageRole(managerId: string): Promise<"absent" | "installed" | "incompatible">;
-  installGoldPageRole(
-    managerId: string,
-    controller: ManagerKnowledgeGoldPageController,
-  ): Promise<void>;
 };
 
 type ManagerKnowledgeBronzeWriter = {
   assertBoundTo(managerId: string):
     | "cybernest-knowledge-bronze-write-v2"
     | Promise<"cybernest-knowledge-bronze-write-v2">;
-  validateCandidate(input: unknown): Promise<unknown>;
-  apply(input: unknown): Promise<unknown>;
-  cancel(input: unknown): Promise<unknown>;
+  saveWorkNote(input: unknown): Promise<unknown>;
+  workNoteStatus(input: unknown): Promise<unknown>;
+  openWorkNote(input: unknown): Promise<unknown>;
+  recallWorkWiki(input: unknown): Promise<unknown>;
+  verifyWorkWikiUse(input: unknown): Promise<unknown>;
 };
 
 type ManagerKnowledgeSourceReader = {
   assertBoundTo(managerId: string): string | Promise<string>;
-  verifySource(input: unknown): Promise<unknown>;
+  freezeWorkNote(workspace: string, chat: number, proposal: unknown): Promise<unknown>;
+  acknowledgeWorkNote(workspace: string, chat: number, operation: string, receipt: {note: string; version: string; generation: number}): Promise<void>;
 };
-
-type ManagerKnowledgeGoldController = {
-  assertBoundTo(managerId: string):
-    | "cybernest-knowledge-gold-job-control-v1"
-    | Promise<"cybernest-knowledge-gold-job-control-v1">;
-  inspect(): Promise<unknown>;
-  apply(input: unknown): Promise<unknown>;
-};
-
-type ManagerKnowledgeGoldPageController = Readonly<{
-  assertBoundTo(
-    managerId: string,
-  ): "cybernest-knowledge-gold-page-control-v1" |
-      Promise<"cybernest-knowledge-gold-page-control-v1">;
-  inspectPage(input: unknown): Promise<unknown>;
-  admitPageAction(input: unknown): Promise<unknown>;
-  editPage(input: unknown): Promise<unknown>;
-  requestProtectionReleaseAndCleanReplacement(input: unknown): Promise<unknown>;
-}>;
-
-type ManagerKnowledgeVerifiedSource =
-  | Readonly<{
-      version: "os-provenance-dto-v1";
-      kind: "chat_message";
-      chatId: number;
-      sequence: number;
-      timestampMs: number;
-      author: Readonly<{ type: "user" | "agent" | "gadget"; id: string }>;
-    }>
-  | Readonly<{
-      version: "os-provenance-dto-v1";
-      kind: "os_observation";
-      actionId: number;
-      gatekeeperId: number;
-      createdAtMs: number;
-      title: string;
-      resourceTitle: string;
-    }>;
 
 type ManagerKnowledgeAccountSlot = {
   kind: "legacy" | "bound" | "incompatible";
@@ -385,8 +343,6 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   #notificationSubscribers = new Map<object, RpcStub<NotificationSubscriber>>();
   #knowledgeEnsurePromise?: Promise<void>;
   #knowledgeBronzeEnsurePromise?: Promise<void>;
-  #knowledgeGoldEnsurePromise?: Promise<void>;
-  #knowledgeGoldPageEnsurePromise?: Promise<void>;
 
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
@@ -1094,116 +1050,6 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
       throw new Error("Manager Knowledge dependency_unavailable: Bronze role install incomplete.");
   }
 
-  ensureManagerKnowledgeGoldRoles(controller: ManagerKnowledgeGoldController): Promise<void> {
-    return (this.#knowledgeGoldEnsurePromise ??=
-      this.#ensureManagerKnowledgeGoldRoles(controller).finally(() => {
-        this.#knowledgeGoldEnsurePromise = undefined;
-      }));
-  }
-
-  async #ensureManagerKnowledgeGoldRoles(
-    controller: ManagerKnowledgeGoldController,
-  ): Promise<void> {
-    if (!this.storage.created.get())
-      throw new Error("Manager Knowledge integrity_failure: User profile is missing.");
-    const profile: unknown = this.storage.profile.get();
-    if (!isRecord(profile) || profile.type !== "user" || typeof profile.id !== "string" ||
-        !CYBERNEST_MANAGER_UUID.test(profile.id))
-      throw new Error("Manager Knowledge integrity_failure: User profile is not a Manager.");
-    const managerId = profile.id;
-    this.#requireManagerKnowledgePreflight(managerId);
-    if (await controller.assertBoundTo(managerId) !== "cybernest-knowledge-gold-job-control-v1")
-      throw new Error("Manager Knowledge integrity_failure: incompatible Gold controller contract.");
-
-    const slots = await this.#readManagerKnowledgeAccountSlots(managerId);
-    this.#requireManagerKnowledgePreflight(managerId);
-    const account = slots[0];
-    if (account?.kind !== "bound")
-      throw new Error("Manager Knowledge dependency_unavailable: read account is not bound.");
-
-    const accountStub = account.record.account as unknown as ManagerKnowledgeAccountStub;
-    const current = await accountStub.inspectGoldRole(managerId);
-    if (current === "incompatible")
-      throw new Error("Manager Knowledge integrity_failure: incompatible Gold role slot.");
-    if (current === "absent") {
-      this.#requireManagerKnowledgePreflight(managerId);
-      await accountStub.installGoldRole(managerId, controller);
-      this.#requireManagerKnowledgePreflight(managerId);
-    }
-
-    const installed = await accountStub.inspectGoldRole(managerId);
-    if (installed !== "installed")
-      throw new Error("Manager Knowledge dependency_unavailable: Gold role install incomplete.");
-  }
-
-  ensureManagerKnowledgeGoldPageRoles(
-    controller: ManagerKnowledgeGoldPageController,
-  ): Promise<void> {
-    return (this.#knowledgeGoldPageEnsurePromise ??=
-      this.#ensureManagerKnowledgeGoldPageRoles(controller).finally(() => {
-        this.#knowledgeGoldPageEnsurePromise = undefined;
-      }));
-  }
-
-  async #ensureManagerKnowledgeGoldPageRoles(
-    controller: ManagerKnowledgeGoldPageController,
-  ): Promise<void> {
-    if (!this.storage.created.get())
-      throw new Error("Manager Knowledge integrity_failure: User profile is missing.");
-    const profile: unknown = this.storage.profile.get();
-    if (!isRecord(profile) || profile.type !== "user" || typeof profile.id !== "string" ||
-        !CYBERNEST_MANAGER_UUID.test(profile.id))
-      throw new Error("Manager Knowledge integrity_failure: User profile is not a Manager.");
-    const managerId = profile.id;
-    this.#requireManagerKnowledgePreflight(managerId);
-    if (await controller.assertBoundTo(managerId) !==
-        "cybernest-knowledge-gold-page-control-v1")
-      throw new Error("Manager Knowledge integrity_failure: incompatible Gold controller contract.");
-
-    const slots = await this.#readManagerKnowledgeAccountSlots(managerId);
-    this.#requireManagerKnowledgePreflight(managerId);
-    const account = slots[0];
-    if (account?.kind !== "bound")
-      throw new Error("Manager Knowledge dependency_unavailable: read account is not bound.");
-
-    const accountStub = account.record.account as unknown as ManagerKnowledgeAccountStub;
-    const current = await accountStub.inspectGoldPageRole(managerId);
-    if (current === "incompatible")
-      throw new Error("Manager Knowledge integrity_failure: incompatible Gold page-role slot.");
-    if (current === "absent") {
-      this.#requireManagerKnowledgePreflight(managerId);
-      const installSlots = await this.#readManagerKnowledgeAccountSlots(managerId);
-      this.#requireManagerKnowledgePreflight(managerId);
-      const installAccount = installSlots[0];
-      if (installAccount?.kind !== "bound" ||
-          installAccount.record.id !== account.record.id)
-        throw new Error("Manager Knowledge dependency_unavailable: read account changed.");
-      const installAccountStub =
-        installAccount.record.account as unknown as ManagerKnowledgeAccountStub;
-      if (await controller.assertBoundTo(managerId) !==
-          "cybernest-knowledge-gold-page-control-v1")
-        throw new Error("Manager Knowledge integrity_failure: incompatible Gold controller contract.");
-      await installAccountStub.installGoldPageRole(managerId, controller);
-      this.#requireManagerKnowledgePreflight(managerId);
-    }
-
-    const readbackSlots = await this.#readManagerKnowledgeAccountSlots(managerId);
-    this.#requireManagerKnowledgePreflight(managerId);
-    const readbackAccount = readbackSlots[0];
-    if (readbackAccount?.kind !== "bound" ||
-        readbackAccount.record.id !== account.record.id)
-      throw new Error("Manager Knowledge dependency_unavailable: read account changed.");
-    const installed = await (readbackAccount.record.account as unknown as ManagerKnowledgeAccountStub)
-      .inspectGoldPageRole(managerId);
-    if (installed !== "installed")
-      throw new Error("Manager Knowledge dependency_unavailable: Gold page-role install incomplete.");
-  }
-
-  /**
-   * Resolve only OS-owned source metadata through this Manager's User Durable Object. The
-   * workspace selector is never used to find an arbitrary owner: it must already be a fully
-   * created, owner-only workspace in this User DO's native registry.
-   */
   async readOwnWorkNote(note:string,version:string):Promise<{note:string;version:string;markdown:string;generation:number;experiences?:{ref:string;start:number}[]}|null> {
     const profile=this.storage.profile.get();
     if (!profile || profile.type!=="user" || !CYBERNEST_MANAGER_UUID.test(profile.id)) throw new Error("Manager Knowledge permission_denied.");
@@ -1273,131 +1119,6 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   }
   async acknowledgeManagerWorkNote(managerId:string,workspaceId:string,chat:number,operation:string,receipt:{note:string;version:string;generation:number}) {
     return this.#workNoteWorkspace(managerId,workspaceId,chat).acknowledgeOwnerWorkNote(this.ctx.id.toString(),chat,operation,receipt);
-  }
-
-  async verifyManagerKnowledgeSource(
-    managerId: string,
-    input: unknown,
-  ): Promise<ManagerKnowledgeVerifiedSource> {
-    const failure = this.#managerKnowledgePreflightFailure(managerId);
-    if (failure) throw new Error(`Manager Knowledge ${failure}.`);
-    if (!isRecord(input) || Object.keys(input).length !== 2 ||
-        !Object.prototype.hasOwnProperty.call(input, "workspaceId") ||
-        !Object.prototype.hasOwnProperty.call(input, "selector") ||
-        typeof input.workspaceId !== "string" || input.workspaceId.length === 0 ||
-        !isRecord(input.selector)) {
-      throw new Error("Manager Knowledge invalid_input.");
-    }
-
-    const workspaceId = input.workspaceId as string;
-    const record = this.storage.gadgets.get(workspaceId);
-    if (record === undefined || record.id !== workspaceId || record.owner !== undefined ||
-        !isFullyCreated(record)) {
-      throw new Error("Manager Knowledge permission_denied.");
-    }
-
-    let overseerId: DurableObjectId;
-    try {
-      overseerId = this.ctx.exports.OverseerDurableObject.idFromString(workspaceId);
-    } catch (cause) {
-      if (cause instanceof TypeError)
-        throw new Error("Manager Knowledge permission_denied.", { cause });
-      throw cause;
-    }
-    if (overseerId.toString() !== workspaceId)
-      throw new Error("Manager Knowledge permission_denied.");
-    const overseer = this.ctx.exports.OverseerDurableObject.get(overseerId);
-    let session: NativeRpcStub<Overseer> | undefined;
-    let verified: ManagerKnowledgeVerifiedSource;
-    const notifyClosed = () => {};
-    (notifyClosed as unknown as { [Symbol.dispose]?: () => void })[Symbol.dispose] = () => {};
-    try {
-      session = await overseer.open(
-        this.ctx.id.toString(),
-        managerId,
-        notifyClosed as NativeRpcStub<() => void>,
-      );
-
-      const selector = input.selector as Record<string, unknown>;
-      if (selector.kind === "chat_message") {
-      if (Object.keys(selector).length !== 3 ||
-          !Object.prototype.hasOwnProperty.call(selector, "chatId") ||
-          !Object.prototype.hasOwnProperty.call(selector, "sequence") ||
-          !Number.isSafeInteger(selector.chatId) || (selector.chatId as number) < 0 ||
-          !Number.isSafeInteger(selector.sequence) || (selector.sequence as number) < 0) {
-        throw new Error("Manager Knowledge invalid_input.");
-      }
-      const chatId = selector.chatId as number;
-      const sequence = selector.sequence as number;
-      const message = await session.getChatMessage(chatId, sequence);
-      const authorType = message?.author.type;
-      if (message === undefined || message.type !== "message" ||
-          !Number.isSafeInteger(message.chatId) || message.chatId !== chatId ||
-          !Number.isSafeInteger(message.sequence) || message.sequence !== sequence ||
-          !(message.timestamp instanceof Date) ||
-          !Number.isSafeInteger(message.timestamp.getTime()) || message.timestamp.getTime() < 0 ||
-          !isRecord(message.author) ||
-          (authorType !== "user" && authorType !== "agent" && authorType !== "gadget") ||
-          typeof message.author.id !== "string" || message.author.id.length === 0) {
-        throw new Error("Manager Knowledge invalid_input.");
-      }
-      verified = {
-        version: "os-provenance-dto-v1",
-        kind: "chat_message",
-        chatId,
-        sequence,
-        timestampMs: message.timestamp.getTime(),
-        author: { type: message.author.type, id: message.author.id },
-      };
-      } else if (selector.kind === "os_observation") {
-      if (Object.keys(selector).length !== 3 ||
-          !Object.prototype.hasOwnProperty.call(selector, "actionId") ||
-          !Object.prototype.hasOwnProperty.call(selector, "gatekeeperId") ||
-          !Number.isSafeInteger(selector.actionId) || (selector.actionId as number) < 0 ||
-          !Number.isSafeInteger(selector.gatekeeperId) || (selector.gatekeeperId as number) < 0) {
-        throw new Error("Manager Knowledge invalid_input.");
-      }
-      const actionId = selector.actionId as number;
-      const gatekeeperId = selector.gatekeeperId as number;
-      const page = await session.listActions({
-        ...(actionId < Number.MAX_SAFE_INTEGER ? { beforeId: actionId + 1 } : {}),
-        filter: "all",
-      });
-      const action: ActionLogEntry | undefined = page.entries.find((entry) => entry.id === actionId);
-      if (action === undefined || action.type !== "observation" ||
-          action.gatekeeperId !== gatekeeperId ||
-          !Number.isSafeInteger(action.id) || action.id < 0 ||
-          !Number.isSafeInteger(action.gatekeeperId) || action.gatekeeperId < 0 ||
-          !(action.createdAt instanceof Date) ||
-          !Number.isSafeInteger(action.createdAt.getTime()) || action.createdAt.getTime() < 0 ||
-          typeof action.description.title !== "string" ||
-          typeof action.resourceTitle !== "string") {
-        throw new Error("Manager Knowledge invalid_input.");
-      }
-      verified = {
-        version: "os-provenance-dto-v1",
-        kind: "os_observation",
-        actionId,
-        gatekeeperId,
-        createdAtMs: action.createdAt.getTime(),
-        title: action.description.title,
-        resourceTitle: action.resourceTitle,
-      };
-      } else {
-        throw new Error("Manager Knowledge invalid_input.");
-      }
-    } finally {
-      session?.[Symbol.dispose]?.();
-    }
-
-    const latestFailure = this.#managerKnowledgePreflightFailure(managerId);
-    const latestRecord = this.storage.gadgets.get(workspaceId);
-    if (latestFailure) throw new Error(`Manager Knowledge ${latestFailure}.`);
-    if (latestRecord === undefined || latestRecord.owner !== undefined ||
-        !isFullyCreated(latestRecord)) {
-      throw new Error("Manager Knowledge permission_denied.");
-    }
-    return verified;
   }
 
   /**
