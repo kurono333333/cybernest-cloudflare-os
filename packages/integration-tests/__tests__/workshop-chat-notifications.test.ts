@@ -28,6 +28,7 @@ afterAll(async () => {
 class Notifications extends RpcTarget implements NotificationSubscriber {
   readonly events: UserNotification[] = [];
   async notify(event: UserNotification) { this.events.push(event); }
+  async workNoteResultsChanged() {}
 }
 interface Probe extends RpcTarget { run(): Promise<void>; }
 interface Spawner extends RpcTarget {

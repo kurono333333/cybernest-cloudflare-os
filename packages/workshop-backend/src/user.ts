@@ -2063,7 +2063,9 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   }
 
   #workNoteResultsChanged(location: WorkNoteResultLocation) {
-    this.#notificationSubscribers.send(subscriber => subscriber.workNoteResultsChanged(location));
+    // A tab that cannot refresh its outbox can still receive ordinary task notifications.
+    this.ctx.waitUntil(Promise.allSettled(
+        this.#notificationSubscribers.call(subscriber => subscriber.workNoteResultsChanged(location))));
   }
 
   /**
