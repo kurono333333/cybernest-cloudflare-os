@@ -10264,7 +10264,7 @@ export class OverseerDurableObject extends DurableObject<Cloudflare.Env> {
       if (msg.type==="message" && msg.author.type==="user") throw new Error("Manager Knowledge invalid_input.");
     }
     const selectors=proposal.attachmentSelectors??[];
-    const selected=[...new Set([...proposal.messageSequences,...selectors.map(s=>s.sequence),directive.sequence])].sort((a,b)=>a-b);
+    const selected=[...new Set([...proposal.messageSequences,...selectors.map(s=>s.sequence),directive.sequence])].toSorted((a,b)=>a-b);
     const messages:FixedWorkNote["messages"]=[];
     const artifacts:FixedWorkNote["artifacts"]=[];
     for (const sequence of selected) {
