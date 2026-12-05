@@ -420,9 +420,16 @@ function isValidGadgetRecord(record: unknown): record is GadgetRecord {
 
 function workspaceListing(record: GadgetRecord): WorkspaceMetadataWithTimestamps | null {
   if (!isFullyCreated(record)) return null;
-  if (!("chatSeedPending" in record)) return record;
-  let {chatSeedPending: _seed, ...listing} = record;
-  return listing;
+  // Older activity updates advanced lastActive but left an explicitly created workspace unused.
+  const listing = !record.owner && record.lifecycle === "unused" && record.lastActive > record.created
+      ? {...record, lifecycle: "active" as const} : record;
+  if (!("chatSeedPending" in listing)) return listing;
+  const {chatSeedPending: _seed, ...visible} = listing;
+  return visible;
+}
+
+function withWorkspaceActivity(record: GadgetRecord, lastActive: Date, totalCost?: number): GadgetRecord {
+  return {...record, lastActive, lifecycle: "active", ...(totalCost ? {totalCost} : {})};
 }
 
 function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
@@ -2547,15 +2554,8 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   }
 
   async newWorkspace(id: string, title: string): Promise<void> {
-    if (this.env.CYBERNEST_PRIVATE_MANAGER_RUNTIME !== "true") {
-      // The standard runtime keeps newly opened workspaces provisional until activity begins.
-      return this.newProvisionalWorkspace(id, title);
-    }
-
-    const ownedCount = Array.from(this.storage.gadgets.list())
-      .filter(gadget => gadget.owner === undefined)
-      .length;
-    this.#writeNewGadgetRecord(id, title, ownedCount);
+    const state = this.env.CYBERNEST_PRIVATE_MANAGER_RUNTIME === "true" ? "unused" : "provisional";
+    this.#registerOwnedWorkspace(id, title, state);
   }
 
   defaultWorkspace(mode: "prepare" | "observe"): string | null {
@@ -2596,43 +2596,29 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
       if (mode === "observe") return {status: "empty"};
 
       const id = this.ctx.exports.OverseerDurableObject.newUniqueId().toString();
-      this.#writeNewGadgetRecord(id, "Untitled Workspace", owned.length);
+      this.#registerOwnedWorkspace(id, "Untitled Workspace", "unused", owned.length);
       return {status: "ready", id};
     });
   }
 
-  #writeNewGadgetRecord(id: string, title: string, ownedCount: number): void {
-    if (ownedCount >= MAX_WORKSPACES_PER_USER) {
-      throw new Error("Workspace limit reached.");
-    }
-    let created = new Date();
-    this.storage.gadgets.put({id, title, created, lastActive: created, lifecycle: "unused"});
+  /** A blueprint workspace stays off the owner's list until its first activity. */
+  async newProvisionalWorkspace(id: string, title: string): Promise<void> {
+    this.#registerOwnedWorkspace(id, title, "provisional");
   }
 
-  /**
-   * Internal agent/external-message registration must remain provisional until the existing
-   * activity path calls setWorkspaceLastActive(). It deliberately does not call newWorkspace(), whose
-   * semantics are the user-visible durable creation boundary.
-   */
-  async newProvisionalWorkspace(id: string, title: string): Promise<void> {
-    const ownedCount = Array.from(this.storage.gadgets.list())
-      .filter(gadget => gadget.owner === undefined)
-      .length;
-    if (ownedCount >= MAX_WORKSPACES_PER_USER) {
-      throw new Error("Workspace limit reached.");
-    }
-    this.storage.gadgets.put({id, title, created: new Date()});
+  #registerOwnedWorkspace(id: string, title: string, state: "unused" | "provisional", ownedCount?: number): void {
+    const count = ownedCount ?? Array.from(this.storage.gadgets.list()).filter(record => record.owner === undefined).length;
+    if (count >= MAX_WORKSPACES_PER_USER) throw new Error("Workspace limit reached.");
+    const created = new Date();
+    this.storage.gadgets.put(state === "unused"
+        ? {id, title, created, lastActive: created, lifecycle: "unused"}
+        : {id, title, created});
   }
 
   async setWorkspaceLastActive(id: string, time: Date, totalCost: number | undefined): Promise<void> {
     let workspace = this.storage.gadgets.get(id);
     if (workspace) {
-      workspace.lastActive = time;
-        workspace.lifecycle = "active";
-      if (totalCost) {
-        workspace.totalCost = totalCost;
-      }
-      this.storage.gadgets.put(workspace);
+      this.storage.gadgets.put(withWorkspaceActivity(workspace, time, totalCost));
     }
   }
 
@@ -2718,7 +2704,7 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     }
     if (listing.activity && newer && !record.owner) {
       let {lastActive, totalCost} = listing.activity;
-      updated = {...updated, lastActive, ...(totalCost ? {totalCost} : {})};
+      updated = withWorkspaceActivity(updated, lastActive, totalCost);
     }
     if (listing.chatAccess && newer && record.owner && record.role === "build" &&
         (listing.chatAccess.length || record.chatAccessRequired)) {

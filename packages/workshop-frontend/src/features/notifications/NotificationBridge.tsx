@@ -240,14 +240,17 @@ export const NotificationBridge = ({
         // Released while still ours, after it took: the User DO reset and forgot it. (A failed
         // subscribe releases it too, so `live` keeps that from retrying in a loop.)
         if (live && subscription === nextSubscription) updateSubscription();
-      }, () => subscription === nextSubscription) as unknown as RpcStub<NotificationSubscriber>;
+      }, () => !released && subscription === nextSubscription) as unknown as RpcStub<NotificationSubscriber>;
       let nextSubscription = authenticatedApi.subscribeToNotifications(subscriber);
       subscription = nextSubscription;
       nextSubscription.then(() => {
         if (subscription !== nextSubscription) return;
         live = true;
         retryDelay = 1_000;
-        if (released) updateSubscription();
+        if (released) {
+          updateSubscription();
+          return;
+        }
         // Catch up on writes made while hidden or while the subscription was connecting.
         window.dispatchEvent(new Event(WORK_NOTE_RESULTS_CHANGED));
       }, error => {

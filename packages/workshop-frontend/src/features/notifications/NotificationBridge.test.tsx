@@ -340,15 +340,24 @@ describe("NotificationBridge", () => {
       subscribers.push(subscriber);
       return Object.assign(ack.promise, {[Symbol.dispose]: dispose});
     });
-    await render();
-    await release(0);
-    expect(authenticatedApi.subscribeToNotifications).toHaveBeenCalledOnce();
-    await act(async () => ack.resolve());
-    expect(authenticatedApi.subscribeToNotifications).toHaveBeenCalledTimes(2);
-    await release(0); // A late release from the replaced callback must not replace the new one.
-    await act(() => subscribers[1].notify(notification));
-    expect(authenticatedApi.subscribeToNotifications).toHaveBeenCalledTimes(2);
-    expect(addToast).toHaveBeenCalledOnce();
+    const refresh = vi.fn<() => void>();
+    window.addEventListener("cybernest:work-note-results-changed", refresh);
+    try {
+      await render();
+      await release(0);
+      expect(authenticatedApi.subscribeToNotifications).toHaveBeenCalledOnce();
+      await act(() => subscribers[0].workNoteResultsChanged({workspace: "work", chat: 1, operation: "released"}));
+      expect(refresh).not.toHaveBeenCalled();
+      await act(async () => ack.resolve());
+      expect(authenticatedApi.subscribeToNotifications).toHaveBeenCalledTimes(2);
+      expect(refresh).toHaveBeenCalledTimes(1);
+      await release(0); // A late release from the replaced callback must not replace the new one.
+      await act(() => subscribers[1].notify(notification));
+      expect(authenticatedApi.subscribeToNotifications).toHaveBeenCalledTimes(2);
+      expect(addToast).toHaveBeenCalledOnce();
+    } finally {
+      window.removeEventListener("cybernest:work-note-results-changed", refresh);
+    }
   });
 
   it("does not immediately retry when a failed subscription releases its arguments", async () => {

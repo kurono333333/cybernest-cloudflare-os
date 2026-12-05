@@ -2185,7 +2185,7 @@ export type AdminUserPage = {
 
 /** One workspace of this deployment, as AdminApi.listWorkspaces() lists it. */
 export type AdminWorkspaceRecord = {
-  /** The workspace id, as AdminApi.inspectWorkspace() and AuthenticatedApi.openGadget() take it. */
+  /** The workspace id, as AdminApi.inspectWorkspace() and AuthenticatedApi.openWorkspace() take it. */
   id: string;
   /** The workspace title, as the workspace last reported it: its first MAX_DIRECTORY_TEXT_LENGTH
    * characters when longer. */

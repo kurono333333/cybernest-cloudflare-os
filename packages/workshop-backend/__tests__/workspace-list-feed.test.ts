@@ -100,6 +100,38 @@ it("mirrors the workspace's rename and activity to its owner", async () => {
     .toMatchObject({title: "Roadmap", lastActive, totalCost: 2.5}));
 });
 
+it("marks a prepared workspace active only for a newer activity update", async () => {
+  const {user} = await newUser("prepared");
+  const id = await user.defaultWorkspace("prepare");
+  if (!id) throw new Error("Expected a prepared workspace");
+  using feed = await subscribed(user);
+  expect(feed.updates.snapshots[0]).toMatchObject([{id, lifecycle: "unused"}]);
+
+  const lastActive = new Date(Date.now() + 60_000);
+  await user.syncWorkspaceListing(id, {listingRev: 2, title: "My work"});
+  await user.syncWorkspaceListing(id, {listingRev: 1, activity: {lastActive, totalCost: 1}});
+  expect(await user.listWorkspaces()).toMatchObject([{id, title: "My work", lifecycle: "unused"}]);
+
+  await user.syncWorkspaceListing(id, {listingRev: 3, activity: {lastActive, totalCost: 2}});
+  const active = {id, lifecycle: "active", lastActive, totalCost: 2};
+  expect(await user.listWorkspaces()).toMatchObject([active]);
+  await vi.waitFor(() => expect(feed.updates.updates.at(-1)).toMatchObject([id, active]));
+});
+
+it("lists a workspace used before activity updates recorded its lifecycle", async () => {
+  const {user} = await newUser("older-listing");
+  const created = new Date("2026-01-01T00:00:00Z");
+  const lastActive = new Date("2026-01-02T00:00:00Z");
+  const id = env.TEST_OVERSEER.getByName(crypto.randomUUID()).id.toString();
+  await runInDurableObject(user, (_impl, ctx) => {
+    makeUserStorage(ctx.storage).gadgets.put({id, title: "Earlier work", created, lastActive, lifecycle: "unused"});
+  });
+  const expected = [{id, created, lastActive, lifecycle: "active"}];
+  expect(await user.listWorkspaces()).toMatchObject(expected);
+  using feed = await subscribed(user);
+  expect(feed.updates.snapshots[0]).toMatchObject(expected);
+});
+
 it("ignores activity from a listing older than one already taken", async () => {
   const {owner, workspaceId} = await setup();
   const newer = new Date(Date.now() + 60_000), older = new Date(Date.now() + 30_000);

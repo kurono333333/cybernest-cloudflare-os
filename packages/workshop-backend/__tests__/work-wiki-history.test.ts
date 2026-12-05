@@ -2,13 +2,14 @@ import { expect, it, vi } from "vitest";
 import type { AiChatMessage } from "@gadgets/workshop-shared/api";
 import { retainedWikiExcerpts } from "../src/work-note.js";
 
+const chatMessage = (sequence: number, who: "user" | "agent"): AiChatMessage => ({
+  chatId: 1, sequence, author: {type: who, id: who, name: who}, timestamp: new Date(sequence),
+  type: "message", message: "original",
+});
+
 it("keeps an authorized excerpt in the first affected assistant message, even if an earlier range has only user text", () => {
   const material = {text: "still current", source: {note: "a", version: "v", url: "/a", experience: "one"}};
-  const row = (sequence: number, who: "user" | "agent"): AiChatMessage => ({
-    chatId: 1, sequence, author: {type: who, id: who, name: who}, timestamp: new Date(sequence),
-    type: "message", message: "original",
-  });
-  const rows = [row(3, "user"), row(4, "agent"), row(7, "agent"), row(8, "agent")];
+  const rows = [chatMessage(3, "user"), chatMessage(4, "agent"), chatMessage(7, "agent"), chatMessage(8, "agent")];
   const load = vi.fn((from: number, before: number) =>
       rows.filter(message => from <= message.sequence && message.sequence < before));
   const ranges = [{from: 3, through: 3}, {from: 7, through: 8}];

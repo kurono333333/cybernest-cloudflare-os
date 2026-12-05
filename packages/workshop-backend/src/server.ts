@@ -4,7 +4,12 @@ import { validateRpc } from "capnweb-validate";
 import { importJWK, jwtVerify, type JWK, type JWTPayload } from "jose";
 import { PublicApi, ROUTER_TAG_PROBE_PATH, VERSION_PATH, type CybernestConnectionBootstrapApi, type CybernestConnectionProofResult, AuthenticatedApi, Overseer, WorkspaceMetadataWithTimestamps, AiChatAuthorInfo, RedactedAiModelConfig, AiGatewayInfo, ModelKind, ConnectedAccountsSubscriber, ConnectedAccountsFilter, GatekeeperVendorFilter, ObserverConfigCallback, BlueprintLibrarySummary, BlueprintPublicInfo, BlueprintUserSummary, BlueprintBindingAssignment, AgentSpawnerConfig, WorkpieceId, BLUEPRINT_SCREENSHOT_PATH_PREFIX, BLUEPRINT_SCREENSHOT_R2_PREFIX, blueprintScreenshotUrl, ServerConfig, CloudflareUsageInfo, CloudflareAccountOption, LoginAttempt, GatekeeperAppInfo, AdminApi, GatekeeperVendorInfo, OutputFormatOffer, ListOutputsResult, UserDirectoryRecord, createOpenWorkspaceError, getOpenWorkspaceErrorCode, OPEN_WORKSPACE_ERROR_CODES, AUTH_ERROR_CODES, createAuthError, ConnectFlowStart, NotificationSubscriber, NotificationMute, WebPushSubscription, type UnreadStateSubscriber, AdminVia } from '@gadgets/workshop-shared/api';
 import type { UiFeatureFlags } from "@gadgets/workshop-shared/feature-flags";
-import type { OutputsSubscriber, OwnBlueprintsSubscriber, UnreadStateScope, UserPreferencesUpdate, UserPreferencesSubscriber, WorkspaceHooksSubscriber, WorkspaceSummarySubscriber, WorkspacesSubscriber } from "@gadgets/workshop-shared/api";
+import type {
+  DefaultWorkspaceState, OutputsSubscriber, OwnBlueprintsSubscriber, UnreadStateScope,
+  UserPreferencesUpdate, UserPreferencesSubscriber, WorkNoteNotice, WorkNoteResultCursor,
+  WorkNoteResultPage, WorkNoteSettlement, WorkNoteWithdrawalIntent, WorkspaceHooksSubscriber,
+  WorkspaceSummarySubscriber, WorkspacesSubscriber,
+} from "@gadgets/workshop-shared/api";
 import { backendVersion, getServerConfig } from "./deployment-config.js";
 import { isDeploymentAdmin, isPasswordAuthEnabled, getAuthGatekeeperAllowlist } from "./auth/config.js";
 import { getAuthVendorBinding } from "./auth/auth-vendors.js";
@@ -184,7 +189,7 @@ export class ManagerKnowledgeSourceReader
     return "cybernest-knowledge-source-read-v1";
   }
 
-  async acknowledgeWorkNote(workspace:string,chat:number,operation:string,receipt:import("@gadgets/workshop-shared/api").WorkNoteSettlement):Promise<void> {
+  async acknowledgeWorkNote(workspace: string, chat: number, operation: string, receipt: WorkNoteSettlement): Promise<void> {
     const {managerId}=this.ctx.props;
     if (!CYBERNEST_MANAGER_UUID.test(managerId)) throw new TypeError("Knowledge source reader requires a Manager binding.");
     const ns=this.ctx.exports.UserDurableObject;
@@ -388,23 +393,22 @@ class AuthenticatedApiImpl extends RpcTarget implements AuthenticatedApi {
     }
   }
 
-  readWorkNoteResults(cursor: import("@gadgets/workshop-shared/api").WorkNoteResultCursor | null):
-      Promise<import("@gadgets/workshop-shared/api").WorkNoteResultPage> {
+  readWorkNoteResults(cursor: WorkNoteResultCursor | null): Promise<WorkNoteResultPage> {
     this.#checkWorkNoteSession();
     return retryOnDoReset(() => this.#user.readWorkNoteResults(cursor));
   }
 
-  resumeWorkNoteDelivery(notice: import("@gadgets/workshop-shared/api").WorkNoteNotice): Promise<void> {
+  resumeWorkNoteDelivery(notice: WorkNoteNotice): Promise<void> {
     this.#checkWorkNoteSession();
     return this.#user.resumeWorkNoteDelivery(notice);
   }
 
-  dismissWorkNoteResult(notice: import("@gadgets/workshop-shared/api").WorkNoteNotice): Promise<void> {
+  dismissWorkNoteResult(notice: WorkNoteNotice): Promise<void> {
     this.#checkWorkNoteSession();
     return this.#user.dismissWorkNoteResult(notice);
   }
 
-  workNoteWithdrawal(input:import("@gadgets/workshop-shared/api").WorkNoteWithdrawalIntent,confirm:boolean) {
+  workNoteWithdrawal(input: WorkNoteWithdrawalIntent, confirm: boolean) {
     this.#checkWorkNoteSession();
     return this.#user.workNoteWithdrawal(input,confirm);
   }
@@ -668,8 +672,8 @@ class AuthenticatedApiImpl extends RpcTarget implements AuthenticatedApi {
     return result;
   }
 
-  inspectDefaultWorkspace(): Promise<import("@gadgets/workshop-shared/api").DefaultWorkspaceState> {
-    return retryOnDoReset<import("@gadgets/workshop-shared/api").DefaultWorkspaceState>(() => this.#user.inspectDefaultWorkspace());
+  inspectDefaultWorkspace(): Promise<DefaultWorkspaceState> {
+    return retryOnDoReset<DefaultWorkspaceState>(() => this.#user.inspectDefaultWorkspace());
   }
 
   defaultWorkspace(mode: "prepare" | "observe"): Promise<string | null> {

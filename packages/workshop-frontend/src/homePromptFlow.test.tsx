@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 /* eslint-disable react/react-in-jsx-scope */
 
+import type { AuthenticatedApi, DefaultWorkspaceState } from "@gadgets/workshop-shared/api";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -8,13 +9,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 const testState = vi.hoisted(() => {
   const listModels = vi.fn<() => Promise<never[]>>(async () => []);
   const newWorkspace = vi.fn<() => never>();
-  const defaultWorkspace = vi.fn<(action: 'observe' | 'prepare') => Promise<string | null>>(
-    async () => null,
-  );
-  async function inspectDefaultWorkspace(this: { defaultWorkspace: typeof defaultWorkspace }): Promise<import("@gadgets/workshop-shared/api").DefaultWorkspaceState> {
-    const id = await this.defaultWorkspace('observe');
-    return id ? { status: 'ready' as const, id } : { status: 'empty' as const };
-  }
+  const defaultWorkspace = vi.fn<AuthenticatedApi["defaultWorkspace"]>().mockResolvedValue(null);
+  const inspectDefaultWorkspace = vi.fn<AuthenticatedApi["inspectDefaultWorkspace"]>()
+    .mockResolvedValue({ status: "empty" });
   return {
     inspectDefaultWorkspace,
     addToast: vi.fn<(toast: unknown) => void>(),
@@ -81,6 +78,7 @@ describe("Home prompt route flow", () => {
     container?.remove();
     testState.rpcContext = null;
     testState.defaultWorkspace.mockReset().mockResolvedValue(null);
+    testState.inspectDefaultWorkspace.mockReset().mockResolvedValue({ status: "empty" });
     testState.authenticatedApi = {
       listModels: testState.listModels,
       newWorkspace: testState.newWorkspace,
@@ -118,11 +116,11 @@ describe("Home prompt route flow", () => {
   });
 
   it("only observes and redirects to an existing default workspace", async () => {
-    testState.defaultWorkspace.mockResolvedValue('workspace-existing');
+    testState.inspectDefaultWorkspace.mockResolvedValue({ status: "ready", id: "workspace-existing" });
     await mountCybernestHome();
 
-    expect(testState.defaultWorkspace).toHaveBeenCalledExactlyOnceWith('observe');
-    expect(testState.defaultWorkspace).not.toHaveBeenCalledWith('prepare');
+    expect(testState.inspectDefaultWorkspace).toHaveBeenCalledExactlyOnceWith();
+    expect(testState.defaultWorkspace).not.toHaveBeenCalled();
     expect(testState.navigate).toHaveBeenCalledExactlyOnceWith({
       to: '/workspace/$id',
       params: { id: 'workspace-existing' },
@@ -131,9 +129,7 @@ describe("Home prompt route flow", () => {
   });
 
   it("prepares only after an explicit action and dispatches prepare once", async () => {
-    testState.defaultWorkspace
-      .mockResolvedValueOnce(null)
-      .mockResolvedValueOnce('workspace-prepared');
+    testState.defaultWorkspace.mockResolvedValueOnce('workspace-prepared');
     await mountCybernestHome();
 
     const prepareButton = container!.querySelector<HTMLButtonElement>('button');
@@ -143,10 +139,8 @@ describe("Home prompt route flow", () => {
       prepareButton!.click();
     });
 
-    expect(testState.defaultWorkspace.mock.calls.map(([action]) => action)).toEqual([
-      'observe',
-      'prepare',
-    ]);
+    expect(testState.inspectDefaultWorkspace).toHaveBeenCalledExactlyOnceWith();
+    expect(testState.defaultWorkspace).toHaveBeenCalledExactlyOnceWith('prepare');
     expect(testState.navigate).toHaveBeenCalledExactlyOnceWith({
       to: '/workspace/$id',
       params: { id: 'workspace-prepared' },
@@ -155,10 +149,7 @@ describe("Home prompt route flow", () => {
   });
 
   it("offers observation only when storage cannot choose a workspace", async () => {
-    testState.authenticatedApi = {
-      ...testState.authenticatedApi,
-      inspectDefaultWorkspace: async () => ({ status: 'unknown' }),
-    };
+    testState.inspectDefaultWorkspace.mockResolvedValueOnce({ status: 'unknown' });
     await mountCybernestHome();
     expect(container!.querySelector('[role="alert"]')).toBeTruthy();
     expect(container!.textContent).not.toContain('Prepare workspace');
@@ -166,55 +157,43 @@ describe("Home prompt route flow", () => {
   });
 
   it("observes after an uncertain prepare and never prepares again", async () => {
-    testState.defaultWorkspace
-      .mockResolvedValueOnce(null)
-      .mockRejectedValueOnce(new Error('prepare response lost'))
-      .mockResolvedValueOnce(null)
-      .mockResolvedValueOnce(null);
+    testState.defaultWorkspace.mockRejectedValueOnce(new Error('prepare response lost'));
     await mountCybernestHome();
 
     await act(async () => container!.querySelector<HTMLButtonElement>('button')!.click());
     expect(container!.querySelector('[role="alert"]')?.textContent).toMatch(/Check again/);
-    expect(testState.defaultWorkspace.mock.calls.map(([action]) => action)).toEqual([
-      'observe',
-      'prepare',
-      'observe',
-    ]);
+    expect(testState.inspectDefaultWorkspace).toHaveBeenCalledTimes(2);
+    expect(testState.defaultWorkspace).toHaveBeenCalledExactlyOnceWith('prepare');
 
     await act(async () => container!.querySelector<HTMLButtonElement>('button')!.click());
-    expect(testState.defaultWorkspace.mock.calls.map(([action]) => action)).toEqual([
-      'observe',
-      'prepare',
-      'observe',
-      'observe',
-    ]);
+    expect(testState.inspectDefaultWorkspace).toHaveBeenCalledTimes(3);
+    expect(testState.defaultWorkspace).toHaveBeenCalledExactlyOnceWith('prepare');
     expect(testState.navigate).not.toHaveBeenCalled();
   });
 
   it("ignores an older root's delayed observe after a newer root takes over", async () => {
-    let resolveOld!: (id: string | null) => void;
-    const oldObserve = vi.fn<() => Promise<string | null>>(() => new Promise<string | null>((resolve) => { resolveOld = resolve; }));
-    testState.authenticatedApi = { ...testState.authenticatedApi, defaultWorkspace: oldObserve };
+    const previousInspection = Promise.withResolvers<DefaultWorkspaceState>();
+    testState.inspectDefaultWorkspace.mockReturnValueOnce(previousInspection.promise);
     await mountCybernestHome();
 
-    const newObserve = vi.fn<() => Promise<string | null>>(async () => null);
-    testState.authenticatedApi = { ...testState.authenticatedApi, defaultWorkspace: newObserve };
+    const newInspect = vi.fn<AuthenticatedApi["inspectDefaultWorkspace"]>().mockResolvedValue({ status: "empty" });
+    testState.authenticatedApi = { ...testState.authenticatedApi, inspectDefaultWorkspace: newInspect };
     await act(async () => root!.render(<HomePageContent />));
-    expect(newObserve).toHaveBeenCalledExactlyOnceWith('observe');
+    expect(newInspect).toHaveBeenCalledExactlyOnceWith();
 
-    await act(async () => { resolveOld('workspace-from-old-root'); });
+    await act(async () => previousInspection.resolve({ status: 'ready', id: 'workspace-from-old-root' }));
 
     expect(testState.navigate).not.toHaveBeenCalled();
     expect(container!.textContent).toContain('No workspace is ready yet.');
   });
 
   it("lets only the newest overlapping observe navigate", async () => {
-    let resolveFirst!: (id: string | null) => void;
-    let resolveSecond!: (id: string | null) => void;
-    testState.defaultWorkspace
+    const first = Promise.withResolvers<DefaultWorkspaceState>();
+    const second = Promise.withResolvers<DefaultWorkspaceState>();
+    testState.inspectDefaultWorkspace
       .mockRejectedValueOnce(new Error('initial observation unavailable'))
-      .mockImplementationOnce(() => new Promise<string | null>((resolve) => { resolveFirst = resolve; }))
-      .mockImplementationOnce(() => new Promise<string | null>((resolve) => { resolveSecond = resolve; }));
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
     await mountCybernestHome();
 
     const checkButton = container!.querySelector<HTMLButtonElement>('button');
@@ -224,8 +203,8 @@ describe("Home prompt route flow", () => {
       checkButton!.click();
     });
 
-    await act(async () => { resolveSecond('workspace-from-newest-observe'); });
-    await act(async () => { resolveFirst('workspace-from-stale-observe'); });
+    await act(async () => second.resolve({ status: 'ready', id: 'workspace-from-newest-observe' }));
+    await act(async () => first.resolve({ status: 'ready', id: 'workspace-from-stale-observe' }));
 
     expect(testState.navigate).toHaveBeenCalledExactlyOnceWith({
       to: '/workspace/$id',
@@ -235,28 +214,18 @@ describe("Home prompt route flow", () => {
   });
 
   it("ignores a prepared workspace returned late by a replaced root", async () => {
-    let resolvePrepare!: (id: string | null) => void;
-    const oldRootDefaultWorkspace = vi.fn<(action: 'observe' | 'prepare') => Promise<string | null>>((action) => {
-      if (action === 'prepare') return new Promise<string | null>((resolve) => { resolvePrepare = resolve; });
-      return Promise.resolve(null);
-    });
-    testState.authenticatedApi = {
-      ...testState.authenticatedApi,
-      defaultWorkspace: oldRootDefaultWorkspace,
-    };
+    const prepared = Promise.withResolvers<string | null>();
+    testState.defaultWorkspace.mockReturnValueOnce(prepared.promise);
     await mountCybernestHome();
     await act(async () => container!.querySelector<HTMLButtonElement>('button')!.click());
 
-    const newRootDefaultWorkspace = vi.fn<(action: 'observe' | 'prepare') => Promise<string | null>>(async () => null);
-    testState.authenticatedApi = {
-      ...testState.authenticatedApi,
-      defaultWorkspace: newRootDefaultWorkspace,
-    };
+    const newInspect = vi.fn<AuthenticatedApi["inspectDefaultWorkspace"]>().mockResolvedValue({ status: "empty" });
+    testState.authenticatedApi = { ...testState.authenticatedApi, inspectDefaultWorkspace: newInspect };
     await act(async () => root!.render(<HomePageContent />));
-    await act(async () => { resolvePrepare('workspace-from-old-prepare'); });
+    await act(async () => prepared.resolve('workspace-from-old-prepare'));
 
-    expect(oldRootDefaultWorkspace).toHaveBeenCalledWith('prepare');
-    expect(newRootDefaultWorkspace).toHaveBeenCalledExactlyOnceWith('observe');
+    expect(testState.defaultWorkspace).toHaveBeenCalledExactlyOnceWith('prepare');
+    expect(newInspect).toHaveBeenCalledExactlyOnceWith();
     expect(container!.querySelector('[role="alert"]')).toBeTruthy();
     expect(container!.textContent).not.toContain('Prepare workspace');
     expect(testState.navigate).not.toHaveBeenCalled();

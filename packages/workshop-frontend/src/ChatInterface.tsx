@@ -3801,13 +3801,13 @@ function ChatInterface({
     stream(chatId: number, event: AiChatStreamEvent) {
       if (event.type === "workWikiVisibility") {
         const { wikiVisibility, historyPages, wikiRefresh } = cacheRef.current;
-        const previous = wikiVisibility.get(chatId);
+        const previousVisibility = wikiVisibility.get(chatId);
         if (event.ranges.length) wikiVisibility.set(chatId, event);
         else wikiVisibility.delete(chatId);
 
-        const relaxed = previous && (previous.ranges.some(old => !event.ranges.some(
+        const relaxed = previousVisibility && (previousVisibility.ranges.some(old => !event.ranges.some(
           range => range.from <= old.from && range.through >= old.through)) ||
-          event.retained.some(row => !previous.retained.some(old =>
+          event.retained.some(row => !previousVisibility.retained.some(old =>
             old.sequence === row.sequence && old.message === row.message)));
         const pending = wikiRefresh.get(chatId);
         if (relaxed || pending) {
