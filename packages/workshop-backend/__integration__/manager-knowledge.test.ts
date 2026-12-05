@@ -1,12 +1,8 @@
-import { env, exports, RpcStub as NativeRpcStub } from "cloudflare:workers";
+import { env, exports } from "cloudflare:workers";
 import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { RpcStub, RpcTarget } from "capnweb";
 import { describe, expect, it } from "vitest";
-import {
-  GOLD_CONTROL_CONTRACT,
-  GOLD_PAGE_CONTROL_CONTRACT,
-  type ManagerKnowledgeCapability,
-} from "./manager-knowledge-worker.js";
+import type { ManagerKnowledgeCapability } from "./manager-knowledge-worker.js";
 
 type ManagerKnowledgeBridge = {
   inspectManagerKnowledge(managerId: string): Promise<

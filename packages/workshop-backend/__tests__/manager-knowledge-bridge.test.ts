@@ -4,7 +4,6 @@ import { ManagerKnowledgeBridge } from "../src/server.js";
 import { isManagerKnowledgeAccount } from "../src/user.js";
 
 const managerId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-const otherManagerId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 
 type BridgeFixture = {
   bridge: ManagerKnowledgeBridge;

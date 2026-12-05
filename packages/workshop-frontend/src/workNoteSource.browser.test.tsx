@@ -1,10 +1,14 @@
-import { act } from "react";
+import type { AuthenticatedApi } from "@gadgets/workshop-shared/api";
+import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import { Route } from "./routes/knowledge.notes.$note.versions.$version";
 
-const api = vi.hoisted(() => ({ readOwnWorkNote: vi.fn(), workNoteWithdrawal: vi.fn() }));
+const api = vi.hoisted(() => ({
+  readOwnWorkNote: vi.fn<AuthenticatedApi["readOwnWorkNote"]>(),
+  workNoteWithdrawal: vi.fn<AuthenticatedApi["workNoteWithdrawal"]>(),
+}));
 vi.mock("./AuthContext", () => ({ useAuthenticatedApi: () => ({ authenticatedApi: api }) }));
 const source = { note: "map", version: "map-1" };
 const location = { workspace: "owner-workspace", chat: 8, operation: "withdraw-map" };
@@ -28,7 +32,7 @@ afterEach(async () => {
 });
 async function show() {
   const Component = Route.options.component!;
-  await act(async () => root.render(<Component />));
+  await act(async () => root.render(createElement(Component)));
 }
 it("opens the exact experience fragment supplied by the authenticated source view",async()=>{
   vi.mocked(Route.useSearch).mockReturnValue({});
