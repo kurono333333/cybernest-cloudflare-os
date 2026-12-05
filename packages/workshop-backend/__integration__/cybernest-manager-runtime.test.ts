@@ -11,7 +11,7 @@ import {
   type AiChatMetadata,
   type AuthenticatedApi,
   type CybernestConnectionBootstrapApi,
-  type GadgetMetadataWithTimestamps,
+  type WorkspaceMetadataWithTimestamps,
   type Overseer,
   type PublicApi,
 } from "@gadgets/workshop-shared/api";
@@ -127,12 +127,12 @@ type LegacySharingFixture = {
   addCollaborator(input: {
     caller: {profileId: string; isOwner: boolean};
     profile: {type: "user"; id: string; name: string};
-    role: "use";
+    grant: "workspace";
     note?: string;
   }): unknown;
   createShareLink(input: {
     caller: {profileId: string; isOwner: boolean};
-    role: "use";
+    grant: "workspace";
     note?: string;
   }): Promise<{key: string; linkId: string}>;
   isCollaborator(profileId: string): boolean;
@@ -424,10 +424,10 @@ async function settleRpcWithin<T>(
 async function waitForGadget(
   api: RpcStub<AuthenticatedApi>,
   id: string,
-): Promise<GadgetMetadataWithTimestamps> {
+): Promise<WorkspaceMetadataWithTimestamps> {
   const deadline = Date.now() + 2_000;
   while (Date.now() < deadline) {
-    const gadget = (await api.listGadgets()).find((item) => item.id === id);
+    const gadget = (await api.listWorkspaces()).find((item) => item.id === id);
     if (gadget) return gadget;
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
@@ -602,13 +602,13 @@ describe("Cybernest Manager runtime", () => {
       const authenticatedApi = result.authenticatedApi;
       await expect(authenticatedApi.whoami()).resolves.toMatchObject({ type: "user", id });
       await expect(managerProfile(id)).resolves.toMatchObject({ type: "user", id });
-      await expect(authenticatedApi.listGadgets()).resolves.toEqual([]);
+      await expect(authenticatedApi.listWorkspaces()).resolves.toEqual([]);
       await expect(authenticatedApi.defaultWorkspace("observe")).resolves.toBeNull();
-      await expect(authenticatedApi.listGadgets()).resolves.toEqual([]);
+      await expect(authenticatedApi.listWorkspaces()).resolves.toEqual([]);
 
       const workspaceId = await authenticatedApi.defaultWorkspace("prepare");
       expect(workspaceId).toEqual(expect.any(String));
-      await expect(authenticatedApi.listGadgets()).resolves.toEqual(
+      await expect(authenticatedApi.listWorkspaces()).resolves.toEqual(
         expect.arrayContaining([
           expect.objectContaining({ id: workspaceId, lifecycle: "unused" }),
         ]),
@@ -836,12 +836,12 @@ describe("Cybernest Manager runtime", () => {
 
     const session = await connectProductNative(id);
     try {
-      await expect(session.api.listGadgets()).resolves.toEqual(expect.any(Array));
+      await expect(session.api.listWorkspaces()).resolves.toEqual(expect.any(Array));
       const legacy = session.api as unknown as {
-        listWorkspaces(): Promise<unknown>;
+        listGadgets(): Promise<unknown>;
         createWorkspace(): Promise<unknown>;
       };
-      await expectValidatorRejection(legacy.listWorkspaces());
+      await expectValidatorRejection(legacy.listGadgets());
       await expectValidatorRejection(legacy.createWorkspace());
     } finally {
       close(session);
@@ -865,7 +865,7 @@ describe("Cybernest Manager runtime", () => {
     const id = managerId();
     await ensure(id);
     const session = await connectProductNative(id);
-    const workspace = await session.api.newGadget();
+    const workspace = await session.api.newWorkspace();
     try {
       const workspaceId = (await workspace.getMetadata()).id;
       const owner = exports.UserDurableObject.idFromName(id).toString();
@@ -1128,7 +1128,7 @@ describe("Cybernest Manager runtime", () => {
     const session = await connectProductNative(id);
     let workspace: RpcStub<Overseer> | undefined;
     try {
-      workspace = await session.api.newGadget();
+      workspace = await session.api.newWorkspace();
       const workspaceId = (await workspace.getMetadata()).id;
       const chatId = 41;
       await seedHistory(
@@ -1166,7 +1166,7 @@ describe("Cybernest Manager runtime", () => {
     const session = await connectProductNative(id);
     let workspace: RpcStub<Overseer> | undefined;
     try {
-      workspace = await session.api.newGadget();
+      workspace = await session.api.newWorkspace();
       const workspaceId = (await workspace.getMetadata()).id;
       const chatId = 42;
       await seedHistory(
@@ -1198,7 +1198,7 @@ describe("Cybernest Manager runtime", () => {
     const session = await connectProductNative(id);
     let workspace: RpcStub<Overseer> | undefined;
     try {
-      workspace = await session.api.newGadget();
+      workspace = await session.api.newWorkspace();
       const workspaceId = (await workspace.getMetadata()).id;
       const chatId = 43;
       const chunk = "界".repeat(22_000);
@@ -1229,16 +1229,16 @@ describe("Cybernest Manager runtime", () => {
 
     await runInDurableObject(user, async (instance) => {
       const owner = instance as unknown as {
-        newGadget(id: string, title: string): Promise<void>;
-        listGadgets(): Promise<unknown[]>;
+        newWorkspace(id: string, title: string): Promise<void>;
+        listWorkspaces(): Promise<unknown[]>;
       };
       for (let index = 0; index < 100; index += 1) {
-        await owner.newGadget(`workspace-${index}-${crypto.randomUUID()}`, `Workspace ${index}`);
+        await owner.newWorkspace(`workspace-${index}-${crypto.randomUUID()}`, `Workspace ${index}`);
       }
       await expect(
-        owner.newGadget(`workspace-over-limit-${crypto.randomUUID()}`, "Over limit"),
+        owner.newWorkspace(`workspace-over-limit-${crypto.randomUUID()}`, "Over limit"),
       ).rejects.toThrow("Workspace limit reached");
-      await expect(owner.listGadgets()).resolves.toHaveLength(100);
+      await expect(owner.listWorkspaces()).resolves.toHaveLength(100);
     });
   });
   it("ensures one manager profile, isolates A/B state, and reconnects to A", async () => {
@@ -1254,7 +1254,7 @@ describe("Cybernest Manager runtime", () => {
         id: managerA,
       });
 
-      const workspace = await sessionA.api.newGadget();
+      const workspace = await sessionA.api.newWorkspace();
       try {
         const metadata = await workspace.getMetadata();
         gadgetId = metadata.id;
@@ -1276,7 +1276,7 @@ describe("Cybernest Manager runtime", () => {
         type: "user",
         id: managerB,
       });
-      await expect(sessionB.api.listGadgets()).resolves.not.toContainEqual(
+      await expect(sessionB.api.listWorkspaces()).resolves.not.toContainEqual(
         expect.objectContaining({ id: gadgetId! }),
       );
     } finally {
@@ -1324,7 +1324,7 @@ describe("Cybernest Manager runtime", () => {
         disposeProofResult(proofResult);
       }
       await expect(root.whoami()).resolves.toMatchObject({ id: manager });
-      workspace = await root.newGadget();
+      workspace = await root.newWorkspace();
       const metadata = await workspace.getMetadata();
       const firstAcceptAt = Math.min(guestAcceptedAt, authenticatedAcceptedAt);
       const untilPreDeadline =
@@ -1423,7 +1423,7 @@ describe("Cybernest Manager runtime", () => {
     const ownerSession = await connectProductNative(ownerId);
     let workspaceId: string | undefined;
     try {
-      using workspace = await ownerSession.api.newGadget();
+      using workspace = await ownerSession.api.newWorkspace();
       workspaceId = (await workspace.getMetadata()).id;
     } finally {
       close(ownerSession);
@@ -1440,10 +1440,10 @@ describe("Cybernest Manager runtime", () => {
           ownerNotifyClosed,
         );
       try {
-        await expect(ownerOverseer.addCollaborator(otherId, "use")).rejects.toThrow(
+        await expect(ownerOverseer.addCollaborator(otherId, "workspace")).rejects.toThrow(
           "This Manager runtime is private and cannot be shared.",
         );
-        await expect(ownerOverseer.createShareLink("use")).rejects.toThrow(
+        await expect(ownerOverseer.createShareLink({gadgetId: 1})).rejects.toThrow(
           "This Manager runtime is private and cannot be shared.",
         );
         await expect(ownerOverseer.newShareLinkKey("missing-link")).rejects.toThrow(
@@ -1468,10 +1468,10 @@ describe("Cybernest Manager runtime", () => {
           sharing.addCollaborator({
             caller,
             profile: {type: "user", id: otherId, name: "Legacy collaborator"},
-            role: "use",
+            grant: "workspace",
             note: "legacy",
           });
-          return sharing.createShareLink({caller, role: "use", note: "legacy"});
+          return sharing.createShareLink({caller, grant: "workspace", note: "legacy"});
         });
 
         await expect(ownerOverseer.listCollaborators()).resolves.toEqual(

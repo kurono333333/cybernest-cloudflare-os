@@ -23,6 +23,9 @@
   "browser": {
     "binding": "BROWSER"
   },
+  "version_metadata": {
+    "binding": "CF_VERSION_METADATA"
+  },
   "kv_namespaces": [
     {
       "binding": "BLUEPRINTS",
@@ -75,6 +78,12 @@
       "tag": "v3",
       "new_sqlite_classes": [
         "UserDirectoryDurableObject"
+      ]
+    },
+    {
+      "tag": "v4",
+      "new_sqlite_classes": [
+        "AdminAuditDurableObject"
       ]
     }
   ]

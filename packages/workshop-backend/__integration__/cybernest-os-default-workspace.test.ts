@@ -23,7 +23,7 @@ const TEST_PROOF_DEPLOYMENT = "cybernest-os-integration";
 const TEST_ALLOWED_ORIGIN = "https://workshop.invalid";
 const RESPONSE_WAIT_MS = 2_000;
 const ORIGINAL_GADGET_LIST = Symbol.for("cybernest.s2.original-gadget-list");
-type WorkspaceStub = Awaited<ReturnType<AuthenticatedApi["newGadget"]>>;
+type WorkspaceStub = Awaited<ReturnType<AuthenticatedApi["newWorkspace"]>>;
 
 type Session<T extends RpcTarget = AuthenticatedApi> = {
   api: RpcStub<T>;
@@ -173,7 +173,7 @@ async function deleteWorkspaceRecordFromNativeUser(
   workspaceIdentifier: string,
 ): Promise<void> {
   await runInDurableObject<UserDurableObject, void>(userStub(managerIdentifier), (instance) =>
-    instance.deleteGadget(workspaceIdentifier),
+    instance.deleteWorkspace(workspaceIdentifier),
   );
 }
 
@@ -318,7 +318,7 @@ describe("atomic default workspace on the native OS Worker", () => {
       expect(ownedFullRecords(recordsAfterPrepare)).toHaveLength(1);
       expect(ownedFullRecords(recordsAfterPrepare)[0]?.id).toBe(defaultId);
 
-      const opened = await session.api.openGadget(defaultId);
+      const opened = await session.api.openWorkspace(defaultId);
       try {
         await expect(opened.getMetadata()).resolves.toMatchObject({ id: defaultId });
       } finally {
@@ -326,7 +326,7 @@ describe("atomic default workspace on the native OS Worker", () => {
       }
 
       for (let index = 0; index < 2; index += 1) {
-        workspaces.push(await session.api.newGadget());
+        workspaces.push(await session.api.newWorkspace());
       }
       const ordinaryIds = await Promise.all(
         workspaces.map(async (workspace) => (await workspace.getMetadata()).id),
@@ -350,7 +350,7 @@ describe("atomic default workspace on the native OS Worker", () => {
     let existing: WorkspaceStub | undefined;
     let reopened: WorkspaceStub | undefined;
     try {
-      existing = await session.api.newGadget();
+      existing = await session.api.newWorkspace();
       const existingId = (await existing.getMetadata()).id;
       const before = await readRecords(id);
 
@@ -358,7 +358,7 @@ describe("atomic default workspace on the native OS Worker", () => {
       await expect(session.api.defaultWorkspace("observe")).resolves.toBe(existingId);
       await expect(readRecords(id)).resolves.toEqual(before);
 
-      reopened = await session.api.openGadget(existingId);
+      reopened = await session.api.openWorkspace(existingId);
       await expect(reopened.getMetadata()).resolves.toMatchObject({ id: existingId });
     } finally {
       reopened?.[Symbol.dispose]();

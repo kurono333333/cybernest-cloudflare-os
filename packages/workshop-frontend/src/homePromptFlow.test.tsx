@@ -7,18 +7,18 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 const testState = vi.hoisted(() => {
   const listModels = vi.fn<() => Promise<never[]>>(async () => []);
-  const newGadget = vi.fn<() => never>();
+  const newWorkspace = vi.fn<() => never>();
   const defaultWorkspace = vi.fn<(action: 'observe' | 'prepare') => Promise<string | null>>(
     async () => null,
   );
   return {
     addToast: vi.fn<(toast: unknown) => void>(),
-    authenticatedApi: { listModels, newGadget, defaultWorkspace },
+    authenticatedApi: { listModels, newWorkspace, defaultWorkspace },
     currentUser: { id: "user-a", name: "User A" },
     listModels,
     navigate: vi.fn<(options: unknown) => void>(),
     rpcContext: null as { mode: 'cybernest' } | null,
-    newGadget,
+    newWorkspace,
     defaultWorkspace,
     seeds: [] as Array<{ text?: string; nonce?: number }>,
     draftStorageKeys: [] as Array<string | undefined>,
@@ -77,7 +77,7 @@ describe("Home prompt route flow", () => {
     testState.defaultWorkspace.mockReset().mockResolvedValue(null);
     testState.authenticatedApi = {
       listModels: testState.listModels,
-      newGadget: testState.newGadget,
+      newWorkspace: testState.newWorkspace,
       defaultWorkspace: testState.defaultWorkspace,
     };
     localStorage.clear();
@@ -105,7 +105,7 @@ describe("Home prompt route flow", () => {
     );
     expect(Math.max(...testState.seeds.map(({ nonce }) => nonce ?? 0))).toBe(1);
     expect(testState.navigate).toHaveBeenCalledWith({ to: "/", search: {}, replace: true });
-    expect(testState.newGadget).not.toHaveBeenCalled();
+    expect(testState.newWorkspace).not.toHaveBeenCalled();
     expect(testState.draftStorageKeys).toContain("gadgets:composer-draft:v1:user-a:home");
   });
 
