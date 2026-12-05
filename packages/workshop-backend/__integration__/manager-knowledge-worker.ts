@@ -25,6 +25,7 @@ export * from "../src/server.js";
 // Vitest's ctx.exports analyzer does not follow the production barrel re-export for entrypoints.
 export {
   GatekeeperConnectCallbackImpl,
+  GatekeeperLoopback,
   ManagerKnowledgeBridge,
   UserDurableObject,
 } from "../src/server.js";

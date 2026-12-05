@@ -27,6 +27,9 @@ import {
   LegacyWorkspace, MINUTE, T0, USER, expectHeadsMatchDoc, readDocFiles, setFile,
 } from "./legacy-workspace";
 import { makePreIndexActionStorage, putAction } from "./fixtures.js";
+import { collection, createTypedStorage } from "@gadgets/typed-storage";
+import { chatKeyPrefix } from "../src/storage-schema/overseer-storage";
+import type { WorkNoteOutboxRecord } from "../src/work-note";
 
 declare module "cloudflare:workers" {
   interface ProvidedEnv {
@@ -179,6 +182,32 @@ describe("git-storage migration via the Overseer constructor", () => {
       expect(impl.gitCache.readCommitFiles(rightLog[1].oid))
           .toEqual(readDocFiles(ws.docAt(6), "3"));
     });
+  });
+});
+
+it.each([5, 6, 8])("backfills undismissed results from version %i without losing settled receipts", async version => {
+  const name = "work-note-outbox-v" + version;
+  await inOverseer(name, async impl => {
+    const legacy = createTypedStorage(impl.ctx.storage, {
+      collections: {
+        workNoteOutbox: collection<WorkNoteOutboxRecord>()({
+          primaryKey: row => chatKeyPrefix(row.chat) + row.operation,
+        }),
+      },
+    });
+    for (const [i, operation] of ["dismissed", "visible"].entries()) {
+      legacy.workNoteOutbox.put({ chat: 1, operation, instruction: i, intent: "save",
+        receipt: { note: operation, version: "v1", generation: i + 1 }, dismissed: i === 0 });
+    }
+    expect([...impl.storage.workNoteOutbox.byUndismissed.list()]).toHaveLength(0);
+    impl.storage.version.put(version);
+  });
+  await abortAllDurableObjects();
+  await inOverseer(name, async impl => {
+    const outbox = impl.storage.workNoteOutbox;
+    expect(impl.storage.version.get()).toBe(OVERSEER_STORAGE_VERSION);
+    expect([...outbox.byUndismissed.list()].map(row => row.operation)).toEqual(["visible"]);
+    expect(outbox.get(chatKeyPrefix(1) + "dismissed").receipt.note).toBe("dismissed");
   });
 });
 
@@ -400,10 +429,10 @@ describe("the blueprint-upstream backfill via the Overseer constructor", () => {
 });
 
 describe("the spawner-bindings move via the Overseer constructor", () => {
-  it("turns each spawner's env into bindings, dropping entries whose targets are gone",
-      async () => {
+  it.each([5, 6])("moves legacy spawner env into bindings from version %i, dropping missing targets",
+      async version => {
     let config = { displayName: "Triage", modelId: null };
-    await inOverseer("spawner-bindings", async impl => {
+    await inOverseer(`spawner-bindings-${version}`, async impl => {
       expect(impl.storage.version.get()).toBe(0);
       let cls = impl.ctx.exports.AgentSpawnerGatekeeper({ props: { config } });
       impl.storage.gadgets.put({
@@ -415,18 +444,21 @@ describe("the spawner-bindings move via the Overseer constructor", () => {
       let env = { DESK: 100, DB: 1, GONE: 99 };
       impl.storage.gatekeepers.put(
           { id: 2, class: cls, creationSpec: { type: "agentSpawner", config: { ...config, env } } });
-      impl.storage.version.put(5);
+      impl.storage.gatekeepers.put({ id: 3, class: cls, bindings: { KEPT: { target: 100 } },
+        creationSpec: { type: "agentSpawner", config } });
+      impl.storage.version.put(version);
     });
 
     await abortAllDurableObjects();
 
-    await inOverseer("spawner-bindings", async impl => {
+    await inOverseer(`spawner-bindings-${version}`, async impl => {
       expect(impl.storage.version.get()).toBe(OVERSEER_STORAGE_VERSION);
       expect(impl.storage.gatekeepers.get(2)).toMatchObject({
         creationSpec: { type: "agentSpawner", config },
         bindings: { DESK: { target: 100 }, DB: { target: 1 } },
       });
       expect(impl.storage.gatekeepers.get(2).creationSpec.config).not.toHaveProperty("env");
+      expect(impl.storage.gatekeepers.get(3).bindings).toEqual({ KEPT: { target: 100 } });
       expect(impl.storage.gatekeepers.get(1).bindings).toBeUndefined();
     });
   });

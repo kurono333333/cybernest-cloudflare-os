@@ -144,6 +144,7 @@ async function openChat(
   await server.resolvePendingQuery({ entries: [] })
   return {
     getChatHistory,
+    subscriber: () => subscriber!,
     // Delivers a revert as the server does: the message, then the metadata's generation bump.
     async revertFromStart() {
       await act(async () => {
@@ -153,6 +154,31 @@ async function openChat(
     },
   }
 }
+
+it('refetches a temporarily hidden answer when the owner can use its source again', async () => {
+  const answer = { ...message(2, {type: 'message', message: 'Previously verified answer'}),
+    author: {type: 'agent', id: 'agent', name: 'Agent'} as const };
+  const chat = await openChat({messages: [answer]}, async () => ({messages: []}), () => {});
+  expect(document.body.textContent).toContain('Previously verified answer');
+  const initialReads = chat.getChatHistory.mock.calls.length;
+  const visibility = (ranges: {from: number; through: number}[]) =>
+    act(async () => { chat.subscriber().stream(CHAT_ID, {type: 'workWikiVisibility', ranges, retained: []}); });
+  await visibility([{from: 1, through: 3}]);
+  expect(document.body.textContent).not.toContain('Previously verified answer');
+  await visibility([{from: 3, through: 3}]);
+  expect(document.body.textContent).toContain('Previously verified answer');
+  expect(chat.getChatHistory.mock.calls.length).toBe(initialReads + 1);
+
+  await visibility([{from: 1, through: 3}]);
+  let deliver!: (page: AiChatHistoryPage) => void;
+  chat.getChatHistory.mockImplementationOnce(() => new Promise(resolve => { deliver = resolve; }));
+  await visibility([]);
+  await visibility([{from: 2, through: 2}]);
+  await act(async () => { deliver({messages: [answer]}); });
+  expect(document.body.textContent).not.toContain('Previously verified answer');
+  await visibility([]);
+  expect(document.body.textContent).toContain('Previously verified answer');
+});
 
 const filesOf = (changes: ChatCodeChanges | undefined) =>
   Object.values(changes?.epochChange ?? {}).flat().map(([path]) => path).toSorted()

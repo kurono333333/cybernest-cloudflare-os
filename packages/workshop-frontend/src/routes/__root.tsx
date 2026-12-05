@@ -14,6 +14,7 @@ import AppShell from '../components/AppShell/AppShell'
 import LoginPage from '../LoginPage'
 import OnboardingWizard from '../OnboardingWizard'
 import AccountSelectionModal from '../components/billing/AccountSelectionModal'
+import { WorkNoteResultNotices } from '../features/cybernest/WorkNoteResultNotices'
 import { NotificationBridge } from '../features/notifications/NotificationBridge'
 import { BrowserPushBridge } from '../features/notifications/BrowserPushBridge'
 import { UnreadStateBridge } from '../features/notifications/UnreadStateBridge'
@@ -174,6 +175,7 @@ function RootComponent() {
             <UnreadStateBridge authenticatedApi={authenticatedApi}
               scope={workspace ? {workspaceId: workspace.params.id} : 'summary'}>
               <NotificationBridge authenticatedApi={authenticatedApi} />
+              {isCybernest && <WorkNoteResultNotices />}
               {!isCybernest && <BrowserPushBridge />}
               {!isCybernest && <NativeAppBridge />}
               {!isCybernest && <PageUpdateNotice />}

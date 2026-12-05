@@ -51,7 +51,7 @@ import { blobByteStream, type BlobReader } from "./git-chunked-blob";
 import {
   OVERSEER_STORAGE_VERSION, migrateToActionIndexes, migrateToBlueprintUpstreams,
   migrateToChatIndexes, migrateToFrozenGadgetGrants, migrateToGitStorage, migrateToMultiGadget,
-  migrateToSpawnerBindings, migrateToWorkpieceTypes,
+  migrateToSpawnerBindings, migrateToWorkNoteResultIndex, migrateToWorkpieceTypes,
 } from "./storage-schema/overseer-migrations";
 import type { Usage } from "@earendil-works/pi-ai";
 import {
@@ -137,7 +137,8 @@ import {
   type CreationApproval,
   type GadgetExportFormat,
 } from "@gadgets/workshop-shared/api";
-import { decodeWorkNoteProposal, isUnquotedDirective, type FixedWorkNote, type WorkNoteSaved, type WorkWikiUse, type WorkWikiRange, type WorkNotePart, bindWorkNoteSources, readableWorkWikiMessage, workWikiMessages } from "./work-note.js";
+import { visibleWikiChatMessage, wikiAllowsCheckpoint, type WorkWikiVisibility } from "@gadgets/workshop-shared/api";
+import { decodeWorkNoteProposal, isUnquotedDirective, type FixedWorkNote, type WorkNoteSaved, type WorkWikiUse, type WorkNotePart, bindWorkNoteSources, retainedWikiExcerpts, workWikiMessages, workNoteOutboxMode, savedWorkNoteStatus, WORK_NOTE_RESULT_PAGE_SIZE } from "./work-note.js";
 import { isTextLikeAttachmentMimeType } from "@gadgets/workshop-shared/api";
 import { assertChatHistoryTextBudget, buildBoundedChatHistoryPage } from "./chat-history-limits.js";
 import {
@@ -1025,6 +1026,11 @@ type ChatStateReaders = {
   sharing: SharingManager, throughActionId: number, gatekeepers(): GatekeeperRecord[] | undefined,
 };
 
+type ChatEventListener = {
+  changeApplied(row: ChatChangeRecord): void;
+  stream(chat: number, event: AiChatStreamEvent): void;
+};
+
 class OverseerImpl implements AgentHooks {
   public storage: OverseerStorage;
   readonly logger: ReturnType<typeof createWorkshopLogger>;
@@ -1072,7 +1078,7 @@ class OverseerImpl implements AgentHooks {
 
   // Per-chat in-memory state for running agents.
   #liveChats = new Map<number, LiveChatContext>();
-  #chatSubscribers: Set<RpcStub<AiChatSubscriber>> = new Set();
+  #chatSubscribers = new Set<ChatEventListener>();
   readonly cacheWarmer: ChatCacheWarmer;
 
   #autoApprovalDrainer: AutoApprovalDrainer;
@@ -1118,11 +1124,11 @@ class OverseerImpl implements AgentHooks {
   // Drains of pending agent calls currently in flight, by chat (see drainPendingAgentCalls).
   #pendingCallDrains = new Map<number, Promise<void>>();
 
-  addChatSubscriber(subscriber: RpcStub<AiChatSubscriber>) {
+  addChatSubscriber(subscriber: ChatEventListener) {
     this.#chatSubscribers.add(subscriber);
   }
 
-  removeChatSubscriber(subscriber: RpcStub<AiChatSubscriber>) {
+  removeChatSubscriber(subscriber: ChatEventListener) {
     this.#chatSubscribers.delete(subscriber);
   }
 
@@ -1334,6 +1340,7 @@ class OverseerImpl implements AgentHooks {
   // removes them itself.)
   destroyLiveChat(chatId: number) {
     this.cacheWarmer.end(chatId, "deleted");
+    this.#wikiProvisional.delete(chatId);
     this.#resumeErrors.delete(chatId);
     this.#unregisterRunningAgent(chatId);
     let meta = this.storage.chatMeta.get(chatId);
@@ -2486,8 +2493,8 @@ class OverseerImpl implements AgentHooks {
     this.storage.activeAgents.put(record);
     let aiModel: UserAiModelRecord | undefined;
     let failure: unknown;
-    let leaveSession = () => {};
-    using _resumeSession = {[Symbol.dispose]: () => leaveSession()};
+    let leaveSession: (() => void) | undefined;
+    using _resumeSession = {[Symbol.dispose]: () => leaveSession?.()};
     try {
       let userMeta = await retryOnDoReset(() => this.users.get(
           this.users.idFromString(record.initiatorUserId)).getChatContext(record.modelId), this.logger);
@@ -2635,6 +2642,7 @@ class OverseerImpl implements AgentHooks {
       migrateToSpawnerBindings(this);
       migrateToFrozenGadgetGrants(this);
       migrateToChatIndexes(this);
+      migrateToWorkNoteResultIndex(this);
       // A snapshot dies with the instance whose sessions used it (see createGadgetSnapshot).
       for (let {facetName} of Array.from(this.storage.gadgetSnapshots.list())) {
         this.deleteGadgetSnapshot(facetName);
@@ -3810,11 +3818,11 @@ class OverseerImpl implements AgentHooks {
       if (base === undefined) continue;
       for (let [path, fileChange] of entries) {
         if (!("edit" in fileChange) || result.get(worktreeId)?.has(path)) continue;
-        let key = `${worktreeId}:${path}`;
-        let text = seeds.get(key);
+        const seedKey = `${worktreeId}:${path}`;
+        let text = seeds.get(seedKey);
         if (text === undefined) {
           text = await readBase(base, path) ?? null;
-          seeds.set(key, text);
+          seeds.set(seedKey, text);
         }
         if (text === null) continue;
         if (result === content) result = new Map(content);
@@ -3937,13 +3945,8 @@ class OverseerImpl implements AgentHooks {
 
   // Broadcast one accepted row to chat subscribers (see AiChatSubscriber.changeApplied).
   emitChatChangeApplied(row: ChatChangeRecord): void {
-    for (let subscriber of this.#chatSubscribers) {
-      subscriber.changeApplied(row.chatId, row.generation, row.revision, row.author, row.change,
-                               row.submission).catch(() => {
-        subscriber[Symbol.dispose]();
-        this.#chatSubscribers.delete(subscriber);
-      });
-    }
+    if (this.#chatSubscribers.size && row.author.type !== "user" && this.holdsWikiPreview(row.chatId)) return;
+    for (const listener of this.#chatSubscribers) listener.changeApplied(row);
   }
 
   // Append one row to the chat's change stream: bump the revision, persist the row, keep the
@@ -4163,9 +4166,11 @@ class OverseerImpl implements AgentHooks {
             // executeCode run (see startGatekeeperSession's "worktree" case).
             env[name] = this.makeBindingLoopback(
                 {type: "worktree", id: entry.id, executionId}, caller);
-          } else if (this.storage.gatekeepers.get(entry.id)) {
-            env[name] = this.makeBindingLoopback(
-                {type: "gatekeeper", id: entry.id, executionId}, caller);
+          } else {
+            const gatekeeper = this.storage.gatekeepers.get(entry.id);
+            if (gatekeeper && !this.isAmbientContextLibrary(gatekeeper)) {
+              env[name] = this.makeBindingLoopback({type: "gatekeeper", id: entry.id, executionId}, caller);
+            }
           }
           break;
         }
@@ -7268,7 +7273,7 @@ class OverseerImpl implements AgentHooks {
       if (!this.storage.chatMeta.get(chatId)) return;
       const current = this.storage.chats.get(chatKey(chatId, sequence));
       if (current?.type !== "message") return;
-      const ref = current.attachments?.find(ref => ref.id === id);
+      const ref = current.attachments?.find(candidate => candidate.id === id);
       if (!ref) return;
       const stored = this.storage.chatAttachmentContent.get(id);
       if (stored?.state.type !== "committed" || stored.state.chatId !== chatId) return;
@@ -8323,6 +8328,13 @@ class OverseerImpl implements AgentHooks {
     }
   }
 
+  // A connected Context Library grants access to the entire library. Individual documents
+  // supplied by the owner remain normal chat inputs; only the library-wide capability is withheld.
+  private isAmbientContextLibrary(record: GatekeeperRecord | undefined): boolean {
+    return this.isCybernestPrivateRuntime() && record?.creationSpec?.type === "ambient" &&
+        record.creationSpec.vendorId === "context";
+  }
+
   // Every gatekeeper session -- GatekeeperClientImpl.openSession and binding loopbacks via
   // startGatekeeperSession alike -- passes through here, so this is where a connection still
   // blocked pending a scope-widening restart is refused (see #gatekeepersPendingRestart). Agent
@@ -8337,6 +8349,9 @@ class OverseerImpl implements AgentHooks {
       id: number, facet: Fetcher<Gatekeeper<Session>>, caller: GatekeeperCaller,
       executionId?: string, holder?: SessionHolder): Promise<RpcStub<Session>> {
     this.assertGatekeeperUsable(id);
+    if (caller.from !== "user" && this.isAmbientContextLibrary(this.storage.gatekeepers.get(id))) {
+      throw new Error("Choose the context document in this chat.");
+    }
     let leave = holder && this.joinSession(holder);
     let queue = this.storage.gatekeepers.get(id)?.creationSpec?.type === "agentSpawner"
         ? new AgentSpawnerQueueImpl(this, id, caller, undefined, executionId, leave)
@@ -9012,11 +9027,11 @@ class OverseerImpl implements AgentHooks {
     // A retryable lookup has already released its task to the alarm, so no finally is left to
     // clear the busy marker. Stop must finish that handoff synchronously too.
     if (!this.#runningAgents.has(chatId)) {
-      let meta = this.storage.chatMeta.get(chatId);
-      if (meta?.activeAgent) {
-        delete meta.activeAgent;
-        meta.lastActive = this.getChatTimestamp();
-        this.storage.chatMeta.put(meta);
+      const activeMeta = this.storage.chatMeta.get(chatId);
+      if (activeMeta?.activeAgent) {
+        delete activeMeta.activeAgent;
+        activeMeta.lastActive = this.getChatTimestamp();
+        this.storage.chatMeta.put(activeMeta);
       }
       this.#updateAlarm();
       this.#finishAgentTurn(chatId);
@@ -9228,45 +9243,90 @@ class OverseerImpl implements AgentHooks {
 
   // AgentHooks implementation: the history a pass replays. Messages before the checkpoint boundary
   // stay in storage for history paging.
-  async workWikiRanges(chat:number):Promise<WorkWikiRange[]> {
-    const reads=[...this.storage.workWikiReads.list({prefix:chatKeyPrefix(chat)})];
-    if (!reads.length) return [];
-    const ranges:WorkWikiRange[]=[];
-    const verified:{from:number;material:NonNullable<WorkWikiUse["material"]>}[]=[];
-    const owner=this.ownerId ? this.users.get(this.users.idFromString(this.ownerId)) : undefined;
-    const through=Math.max(0,this.nextChatSequencePeek(chat)-1);
-    for (const read of reads) {
-      if (read.through!==undefined) {ranges.push({from:read.from,through:read.through});continue;}
-      try {
-        if (owner && await owner.checkWorkspaceWorkWiki(this.ctx.id.toString(),chat,{query:read.query,signature:read.signature,...(read.material?{material:read.material}:{})})) {
-          if(read.material)verified.push({from:read.from,material:read.material});
-          continue;
+  #wikiProvisional = new Map<number, boolean>();
+
+  // Provisional model output can only be shown once the completed message has been checked.
+  holdsWikiPreview(chat: number): boolean {
+    if (!this.isCybernestPrivateRuntime()) return false;
+    let holds = this.#wikiProvisional.get(chat);
+    if (holds === undefined) {
+      holds = false;
+      for (const read of this.storage.workWikiReads.list({prefix: chatKeyPrefix(chat)})) {
+        if (read.through === undefined) {
+          holds = true;
+          break;
         }
-        this.storage.workWikiReads.put({...read,through});
-      } catch { /* Temporarily suppress dependent history while the grant cannot be checked. */ }
-      ranges.push({from:read.from,through});
-    }
-    if(ranges.length && verified.length){
-      const rows=[...this.storage.chats.list({prefix:chatKeyPrefix(chat)})];
-      for(const {from,material} of verified){
-        const range=ranges.find(r=>from<=r.through && r.from<=through);
-        if(!range)continue;
-        const target=rows.find(row=>row.sequence>=Math.max(from,range.from) && row.sequence<=range.through && row.type==="message" && row.author.type==="agent");
-        if(!target)continue;
-        const retained=range.retained??=new Map();
-        const value=[material.status??"Wiki",material.text,material.source.url].filter(Boolean).join("\n");
-        retained.set(target.sequence,[...(retained.get(target.sequence)??[]),value]);
       }
+      this.#wikiProvisional.set(chat, holds);
     }
-    return ranges;
+    return holds;
   }
 
-  async filterWorkWikiHistory(chat:number,history:ChatHistory):Promise<ChatHistory> {
-    const ranges=await this.workWikiRanges(chat);
-    if (!ranges.length) return history;
-    const checkpoint=history.checkpoint && ranges.every(r=>r.from>=history.checkpoint!.compactedTo) ? history.checkpoint : undefined;
-    const source=history.checkpoint && !checkpoint ? this.storage.chats.list({prefix:chatKeyPrefix(chat)}) : history.chatMessages;
-    return {...history,checkpoint,measuredTokens:0,chatMessages:[...workWikiMessages(source,ranges)]};
+  rememberWorkWikiRead(read: import("./work-note.js").WorkWikiRead): void {
+    if (!this.storage.chatMeta.get(read.chat)) throw new Error("Manager Knowledge permission_denied.");
+    this.storage.workWikiReads.put(read);
+    this.#wikiProvisional.set(read.chat, true);
+  }
+
+  *historyRows(chat: number, from?: number, before?: number): Iterable<StoredChatMessage> {
+    const prefix = chatKeyPrefix(chat);
+    const end = before === undefined ? undefined : chatKey(chat, before);
+    const limit = CHAT_HISTORY_MAX_MESSAGES + 1;
+    let start = from === undefined ? undefined : chatKey(chat, from);
+    let startAfter: string | undefined;
+    for (;;) {
+      let count = 0;
+      for (const row of this.storage.chats.list({prefix, start, startAfter, end, limit})) {
+        yield row;
+        startAfter = chatKey(chat, row.sequence);
+        count++;
+      }
+      if (count < limit) return;
+      start = undefined;
+    }
+  }
+
+  async workWikiVisibility(chat: number, atPassStart = false): Promise<WorkWikiVisibility> {
+    const visibility: WorkWikiVisibility = {ranges: [], retained: []};
+    const reads = [...this.storage.workWikiReads.list({prefix: chatKeyPrefix(chat)})];
+    if (!reads.length) return visibility;
+    const verified: {from: number; material: NonNullable<WorkWikiUse["material"]>}[] = [];
+    const owner = this.ownerId ? this.users.get(this.users.idFromString(this.ownerId)) : undefined;
+    const through = Math.max(0, this.nextChatSequencePeek(chat) - 1);
+    for (const read of reads) {
+      if (read.through !== undefined) {
+        visibility.ranges.push({from: read.from, through: read.through});
+        continue;
+      }
+      try {
+        const {query, signature, material} = read;
+        const allowed = owner && await owner.checkWorkspaceWorkWiki(this.ctx.id.toString(), chat,
+            {query, signature, ...(material ? {material} : {})});
+        // A deletion while the authority was being consulted must not recreate a stored read.
+        if (!this.storage.chatMeta.get(chat)) return {ranges: [], retained: []};
+        if (allowed) {
+          if (material) verified.push({from: read.from, material});
+          continue;
+        }
+        // An active pass can still append the response that used this source.
+        if (atPassStart || !this.storage.activeAgents.get(chat)) this.storage.workWikiReads.put({...read, through});
+      } catch { /* Suppress provisionally until the owner can check the source again. */ }
+      visibility.ranges.push({from: read.from, through});
+    }
+
+    visibility.retained = retainedWikiExcerpts(visibility.ranges, verified, through,
+        (from, before) => this.historyRows(chat, from, before));
+    return visibility;
+  }
+
+  async filterWorkWikiHistory(chat: number, history: ChatHistory): Promise<ChatHistory> {
+    const visibility = await this.workWikiVisibility(chat, true);
+    this.#wikiProvisional.delete(chat);
+    if (!visibility.ranges.length) return history;
+    const checkpoint = history.checkpoint && wikiAllowsCheckpoint(visibility, history.checkpoint.compactedTo)
+        ? history.checkpoint : undefined;
+    const source = history.checkpoint && !checkpoint ? this.historyRows(chat) : history.chatMessages;
+    return {...history, checkpoint, measuredTokens: 0, chatMessages: [...workWikiMessages(source, visibility)]};
   }
 
   loadChatHistory(chatId: number): ChatHistory {
@@ -10067,7 +10127,8 @@ class OverseerImpl implements AgentHooks {
           .toSorted((a, b) => a - b);
       dirty = true;
     }
-    let ambientIds = context.alwaysAvailableCapsuleIds;
+    let ambientIds = context.alwaysAvailableCapsuleIds.filter(
+        id => !this.isAmbientContextLibrary(this.storage.gatekeepers.get(id)));
 
     if (context.bindings === undefined) {
       let seed: Record<string, WorkpieceId> = Object.create(null);
@@ -10224,7 +10285,7 @@ class OverseerImpl implements AgentHooks {
     if (!context.spawnerConfig) {
       let known = new Set(ambientIds);
       let gained = [...this.storage.gatekeepers.list()]
-          .filter(gk => gk.creationSpec?.type === "ambient" && !known.has(gk.id))
+          .filter(gk => gk.creationSpec?.type === "ambient" && !known.has(gk.id) && !this.isAmbientContextLibrary(gk))
           .map(gk => gk.id)
           .toSorted((a, b) => a - b);
       for (let id of gained) {
@@ -10358,7 +10419,7 @@ class OverseerImpl implements AgentHooks {
       }
       if (gadget) continue;  // ordinary agent-created worktrees never seed a chat
       let gk = this.storage.gatekeepers.get(target);
-      if (!gk || !this.gatekeeperUsable(gk.id)) continue;
+      if (!gk || !this.gatekeeperUsable(gk.id) || this.isAmbientContextLibrary(gk)) continue;
       let info: SeedBindingInfo =
           {name, target, title: gk.resourceTitle || "(untitled resource)", isGadget: false};
       if (ambientSet.has(target)) info.catalog = catalogs.get(target) ?? null;
@@ -11359,9 +11420,9 @@ class OverseerImpl implements AgentHooks {
         throw new Error("Timed out waiting for logs from code execution.");
       }
 
-      let log = trace.logs.map(log => {
+      let log = trace.logs.map(entry => {
         // Message is an array of params.
-        return (log.message as any[]).map(part => {
+        return (entry.message as any[]).map(part => {
           return typeof part === "string" ? part : JSON.stringify(part)
         }).join(" ");
       }).join("\n");
@@ -11951,14 +12012,12 @@ class OverseerImpl implements AgentHooks {
 
   async subscribeToConsoleLogs(subscriber: RpcStub<ConsoleLogSubscriber>): Promise<RpcStub<{}>> {
     let sub = subscriber.dup();
-    sub.onRpcBroken(_ => unsubscribe());
-    this.#tailSubscribers.add(sub);
-
-    let self = this;
-    function unsubscribe() {
-      self.#tailSubscribers.delete(sub);
+    const unsubscribe = () => {
+      this.#tailSubscribers.delete(sub);
       sub[Symbol.dispose]();
-    }
+    };
+    sub.onRpcBroken(unsubscribe);
+    this.#tailSubscribers.add(sub);
 
     // @ts-expect-error Bugs in native RPC types make this not work currently.
     return new NativeRpcStub<{}>({
@@ -11985,12 +12044,9 @@ class OverseerImpl implements AgentHooks {
   }
 
   emitChatStreamEvent(chatId: number, event: AiChatStreamEvent): void {
-    for (let subscriber of this.#chatSubscribers) {
-      subscriber.stream(chatId, event).catch(() => {
-        subscriber[Symbol.dispose]();
-        this.#chatSubscribers.delete(subscriber);
-      });
-    }
+    if (this.#chatSubscribers.size && event.type !== "streamReset" && event.type !== "compacting" &&
+        event.type !== "compacted" && this.holdsWikiPreview(chatId)) return;
+    for (const listener of this.#chatSubscribers) listener.stream(chatId, event);
   }
 
   // The connections of every enabled hook, by the gadget it wakes: its record's `gadgetId`, or
@@ -13005,7 +13061,7 @@ export class OverseerDurableObject extends DurableObject<Cloudflare.Env> {
   }
 
   /** Freeze only original sources of the active owner-initiated chat for private delivery. */
-  async freezeOwnerWorkNote(ownerId:string, chat:number, raw:unknown):Promise<FixedWorkNote|{operation:string;receipt:WorkNoteSaved}> {
+  async freezeOwnerWorkNote(ownerId:string, chat:number, raw:unknown):Promise<FixedWorkNote | {operation:string; receipt:WorkNoteSaved} | {operation:string; failure:import("@gadgets/workshop-shared/api").WorkNoteFailure}> {
     const proposal=decodeWorkNoteProposal(raw);
     const active=this.impl.storage.activeAgents.get(chat);
     if (!ownerId || this.impl.ownerId!==ownerId || active?.initiatorUserId!==ownerId || active.initiator.type!=="user" || active.callbackInitiated)
@@ -13049,7 +13105,7 @@ export class OverseerDurableObject extends DurableObject<Cloudflare.Env> {
       return item.parts as WorkNotePart[];
     });
     const sourceSpans = partsByExperience.map((parts) => parts.map((p) => [p.kind, p.sources]));
-    const expired = messages.some((m) => m.role === "assistant") ? await this.impl.workWikiRanges(chat) : [];
+    const expired = messages.some((m) => m.role === "assistant") ? (await this.impl.workWikiVisibility(chat)).ranges : [];
     const reads = [...this.impl.storage.workWikiReads.list({ prefix: chatKeyPrefix(chat) })];
     await bindWorkNoteSources(partsByExperience.flat(), messages, reads, expired);
     const intent=JSON.stringify([scope,proposal.mode??"save",proposal.correction??null,proposal.review??null,selected.filter(s=>s!==directive.sequence),sourceSpans,selectors,proposal.separate?directive.sequence:null]);
@@ -13057,24 +13113,78 @@ export class OverseerDurableObject extends DurableObject<Cloudflare.Env> {
     for (const item of outbox.list({prefix:chatKeyPrefix(chat)})) {
       if (item.intent!==intent) continue;
       if (item.instruction===directive.sequence && item.receipt) return {operation:item.operation,receipt:item.receipt};
-      if (item.draft && !item.receipt) return item.draft;
+      if (item.instruction === directive.sequence && item.failure) return {operation: item.operation, failure: item.failure};
+      if (item.draft && !item.receipt && !item.failure) return item.draft;
     }
     const operation=crypto.randomUUID();
     const draft:FixedWorkNote={operation,note:proposal.correction?.note??crypto.randomUUID(),version:crypto.randomUUID(),
       baseVersion:proposal.correction?.baseVersion??null,markdown:proposal.mode?directive.message:proposal.markdown,experiences:proposal.experiences,
       ...(proposal.mode?{mode:proposal.mode}:{}), ...(proposal.review?{review:proposal.review}:{}),
       instruction:{chat:scope,message:String(directive.sequence)},messages,artifacts};
-    outbox.put({chat,operation,instruction:directive.sequence,intent,draft,
+    outbox.put({chat,operation,instruction:directive.sequence,intent,draft,mode:draft.mode,
       ...(draft.mode==="withdraw" && draft.baseVersion ? {withdrawalBase:draft.baseVersion}: {})});
     return draft;
+  }
+
+  listOwnerWorkNoteResults(owner: string, after?: string, target?: {chat: number; operation: string}) {
+    const outbox = this.impl.storage.workNoteOutbox;
+    if (!this.impl.ownerId && !outbox.list({limit: 1})[Symbol.iterator]().next().value) {
+      return {items: [], next: null};
+    }
+    if (this.impl.ownerId !== owner) throw new Error("Manager Knowledge permission_denied.");
+    const match = target && outbox.get(chatKeyPrefix(target.chat) + target.operation);
+    const rows = target
+      ? (match && !match.dismissed ? [match] : [])
+      : [...outbox.byUndismissed.list({startAfter: after, limit: WORK_NOTE_RESULT_PAGE_SIZE + 1})];
+    const page = rows.slice(0, WORK_NOTE_RESULT_PAGE_SIZE);
+    const last = page.at(-1);
+    const next = rows.length > page.length && last ? chatKeyPrefix(last.chat) + last.operation : null;
+    const items = page.map(row => ({
+      chat: row.chat, operation: row.operation, note: (row.receipt ?? row.draft)?.note,
+      version: (row.receipt ?? row.draft)?.version, mode: workNoteOutboxMode(row),
+      withdrawalBase: row.withdrawalBase ?? (row.draft?.mode === "withdraw" ? row.draft.baseVersion : undefined), saved: !!row.receipt, failure: row.failure,
+    }));
+    return {items, next};
+  }
+
+  ownerWorkNoteForDelivery(owner: string, chat: number, operation: string): string | null {
+    if (this.impl.ownerId !== owner) throw new Error("Manager Knowledge permission_denied.");
+    const row = this.impl.storage.workNoteOutbox.get(chatKeyPrefix(chat) + operation);
+    if (!row || row.withdrawalBase || row.draft?.mode === "withdraw") throw new Error("Manager Knowledge invalid_input.");
+    if (row.receipt || row.failure) return null;
+    if (!row.draft) throw new Error("Manager Knowledge integrity_failure.");
+    return JSON.stringify(row.draft);
+  }
+
+  settleOwnerWorkNoteFailure(owner: string, chat: number, operation: string,
+      note: string, version: string, failure: import("@gadgets/workshop-shared/api").WorkNoteFailure): void {
+    if (this.impl.ownerId !== owner) throw new Error("Manager Knowledge permission_denied.");
+    const outbox = this.impl.storage.workNoteOutbox;
+    const row = outbox.get(chatKeyPrefix(chat) + operation);
+    if (!row?.draft || row.draft.note !== note || row.draft.version !== version || row.receipt) {
+      throw new Error("Manager Knowledge invalid_input.");
+    }
+    if (row.failure && row.failure !== failure) throw new Error("Manager Knowledge integrity_failure.");
+    if (!row.failure) outbox.put({...row, failure});
+  }
+
+  dismissOwnerWorkNoteResult(owner: string, notice: import("@gadgets/workshop-shared/api").WorkNoteNotice): void {
+    if (this.impl.ownerId !== owner) throw new Error("Manager Knowledge permission_denied.");
+    const outbox = this.impl.storage.workNoteOutbox;
+    const row = outbox.get(chatKeyPrefix(notice.chat) + notice.operation);
+    if (!row) throw new Error("Manager Knowledge invalid_input.");
+    const status = row.receipt ? savedWorkNoteStatus(workNoteOutboxMode(row)) : row.failure;
+    if (!status || notice.status !== status) throw new Error("Manager Knowledge invalid_input.");
+    if (!row.dismissed) outbox.put({...row, dismissed: true});
   }
 
   ownerWithdrawal(owner:string,chat:number,operation:string,note:string,version:string) {
     if (this.impl.ownerId!==owner) throw new Error("Manager Knowledge permission_denied.");
     const row=this.impl.storage.workNoteOutbox.get(chatKeyPrefix(chat)+operation);
-    if (!row || row.withdrawalBase!==version || (row.draft??row.receipt)?.note!==note ||
+    if (!row || (row.withdrawalBase??row.draft?.baseVersion)!==version || (row.draft??row.receipt)?.note!==note ||
         (row.draft && row.draft.mode!=="withdraw")) throw new Error("Manager Knowledge invalid_input.");
     if (row.receipt) return {receipt:row.receipt};
+    if (row.failure) return {failure:row.failure};
     if (!row.draft) throw new Error("Manager Knowledge dependency_unavailable.");
     return {draftJson:JSON.stringify(row.draft),version:row.draft.version};
   }
@@ -13084,10 +13194,10 @@ export class OverseerDurableObject extends DurableObject<Cloudflare.Env> {
     if (this.impl.ownerId!==owner) throw new Error("Manager Knowledge permission_denied.");
     const outbox=this.impl.storage.workNoteOutbox;
     const prior=outbox.get(chatKeyPrefix(chat)+operation);
-    if (!prior || !Number.isSafeInteger(receipt.generation) || receipt.generation<=0 ||
+    if (!prior || prior.failure || !Number.isSafeInteger(receipt.generation) || receipt.generation<=0 ||
         (prior.draft??prior.receipt)?.note!==receipt.note || (prior.draft??prior.receipt)?.version!==receipt.version)
       throw new Error("Manager Knowledge invalid_input.");
-    if (!prior.receipt) outbox.put({...prior,draft:undefined,receipt});
+    if (!prior.receipt) outbox.put({...prior,mode:workNoteOutboxMode(prior),draft:undefined,receipt});
   }
 
   // Initialize a brand-new workspace's storage. (Before git-backed code storage this also wrote
@@ -13796,7 +13906,7 @@ export class GadgetTailLoopback extends WorkerEntrypoint<Cloudflare.Env, GadgetT
    * New-style streaming tail worker. Delivers gadget console logs to the product UI in real time.
    * Do not console.log the tail events here — they spam wrangler dev and are not ops logs.
    */
-  tailStream(event: TailStream.TailEvent<TailStream.Onset>)
+  tailStream(_onset: TailStream.TailEvent<TailStream.Onset>)
       : TailStream.TailEventHandlerType | Promise<TailStream.TailEventHandlerType> {
     return {
       log: (event: TailStream.TailEvent<TailStream.Log>) => {
@@ -14999,8 +15109,8 @@ class OverseerClientInterface extends RpcTarget
       }
       result.reverse();
       // Keep the raw cursor even when a withdrawn Wiki read hides every message on this page.
-      const ranges = await this.impl.workWikiRanges(chatId);
-      const messages = Array.from(workWikiMessages(result, ranges),
+      const visibility = await this.impl.workWikiVisibility(chatId);
+      const messages = Array.from(workWikiMessages(result, visibility),
           message => this.#getChatMessageForClient(message, {left: 0}));
       // Code changes were bounded while selecting this page. Other response text, including
       // hydrated action logs, still obeys the Cybernest text limit.
@@ -15011,8 +15121,8 @@ class OverseerClientInterface extends RpcTarget
     let checkpoint = beforeSequence === undefined
         ? this.impl.getActiveChatCompaction(chatId)
         : this.impl.getChatCompactionBelow(chatId, beforeSequence);
-    const ranges=await this.impl.workWikiRanges(chatId);
-    const compacted = checkpoint === undefined || ranges.some(r=>r.from<checkpoint.compactedTo) ? undefined : {
+    const visibility = await this.impl.workWikiVisibility(chatId);
+    const compacted = checkpoint === undefined || !wikiAllowsCheckpoint(visibility, checkpoint.compactedTo) ? undefined : {
       to: checkpoint.compactedTo,
       summary: checkpoint.summary,
       ...(checkpoint.proposedChange === undefined
@@ -15021,12 +15131,7 @@ class OverseerClientInterface extends RpcTarget
 
     const inlineBytes = {left: MAX_CLIENT_INLINE_PAGE_BYTES};
     return buildBoundedChatHistoryPage(
-      workWikiMessages(this.impl.storage.chats.list({
-        prefix: chatKeyPrefix(chatId),
-        start: compacted && checkpoint ? chatKey(chatId, checkpoint.compactedTo) : undefined,
-        end: beforeSequence === undefined ? undefined : chatKey(chatId, beforeSequence),
-        limit: CHAT_HISTORY_MAX_MESSAGES + 1,
-      }),ranges),
+      workWikiMessages(this.impl.historyRows(chatId, compacted?.to, beforeSequence), visibility),
       compacted,
       (message) => this.#getChatMessageForClient(message, inlineBytes),
     );
@@ -15034,7 +15139,7 @@ class OverseerClientInterface extends RpcTarget
 
   async getChatMessage(chatId: number, sequence: number): Promise<AiChatMessage | undefined> {
     let msg = this.impl.storage.chats.get(chatKey(chatId, sequence));
-    const visible=msg && readableWorkWikiMessage(msg,await this.impl.workWikiRanges(chatId));
+    const visible = msg && visibleWikiChatMessage(msg, await this.impl.workWikiVisibility(chatId));
     return visible ? this.#getChatMessageForClient(visible) : undefined;
   }
 
@@ -15056,30 +15161,61 @@ class OverseerClientInterface extends RpcTarget
     let replayCount = 0;
 
     subscriber = subscriber.dup();  // keep stub after return
-    this.impl.addChatSubscriber(subscriber);
-    subscriber.onRpcBroken(_ => unsubscribe());
-
-    // Send the server-instance generation first, before any catch-up callbacks, so the client can
-    // detect a full DO restart and discard stale provisional stream state.
-    subscriber.streamGeneration(this.impl.streamGeneration).catch(unsubscribe);
 
     let impl = this.impl;
+    let disposed = false;
+    let deliveries = Promise.resolve();
+    function ordered(send: () => void | Promise<void>) {
+      if (!impl.isCybernestPrivateRuntime()) {
+        if (!disposed) {
+          try { void Promise.resolve(send()).catch(unsubscribe); }
+          catch { unsubscribe(); }
+        }
+        return;
+      }
+      deliveries = deliveries.then(() => disposed ? undefined : send()).catch(unsubscribe);
+      impl.ctx.waitUntil(deliveries);
+    }
     let metaSubscriber = {
       add(record: AiChatMetadata) {
-        subscriber.metadata(impl.chatMetaForClient(record)).catch(unsubscribe);
+        ordered(() => { subscriber.metadata(impl.chatMetaForClient(record)).catch(unsubscribe); });
       },
       update(oldRecord: AiChatMetadata, newRecord: AiChatMetadata): void {
-        subscriber.metadata(impl.chatMetaForClient(newRecord)).catch(unsubscribe);
+        ordered(() => { subscriber.metadata(impl.chatMetaForClient(newRecord)).catch(unsubscribe); });
       },
       remove(record: AiChatMetadata): void {
-        subscriber.deleted(record.id);
+        ordered(() => {
+          lastVisibility.delete(record.id);
+          replayVisibility.delete(record.id);
+          subscriber.deleted(record.id).catch(unsubscribe);
+        });
       }
     }
 
-    let self = this;
-    function deliverMessage(record: AiChatMessage) {
-      subscriber.message(self.#getChatMessageForClient(record)).catch(unsubscribe);
+    const lastVisibility = new Map<number, string>();
+    const replayVisibility = new Map<number, WorkWikiVisibility>();
+    async function visibility(chat: number, replay: boolean, initial = false) {
+      const cached = replay && replayVisibility.get(chat);
+      if (cached) return cached;
+      const current = await impl.workWikiVisibility(chat);
+      if (replay) replayVisibility.set(chat, current);
+      if (!disposed && (initial || current.ranges.length || lastVisibility.has(chat))) {
+        const key = JSON.stringify(current);
+        if (lastVisibility.get(chat) !== key) {
+          lastVisibility.set(chat, key);
+          subscriber.stream(chat, {type: "workWikiVisibility", ...current}).catch(unsubscribe);
+        }
+      }
+      return current;
     }
+
+    const deliverMessage = (record: AiChatMessage, replay = false) => {
+      ordered(async () => {
+        const visible = impl.isCybernestPrivateRuntime()
+            ? visibleWikiChatMessage(record, await visibility(record.chatId, replay)) : record;
+        if (!disposed && visible) subscriber.message(this.#getChatMessageForClient(visible)).catch(unsubscribe);
+      });
+    };
 
     let msgSubscriber = {
       add(record: AiChatMessage) {
@@ -15096,16 +15232,37 @@ class OverseerClientInterface extends RpcTarget
       }
     }
 
-    let disposed = false;
     function unsubscribe() {
       if (disposed) return;
       disposed = true;
       chats.unsubscribe(msgSubscriber);
       chatMeta.unsubscribe(metaSubscriber);
-      self.impl.removeChatSubscriber(subscriber);
+      impl.removeChatSubscriber(listener);
       subscriber[Symbol.dispose]();
     };
 
+    const listener: ChatEventListener = {
+      changeApplied(row) {
+        ordered(() => {
+          subscriber.changeApplied(row.chatId, row.generation, row.revision, row.author, row.change,
+                                   row.submission).catch(unsubscribe);
+        });
+      },
+      stream(chat, event) { subscriber.stream(chat, event).catch(unsubscribe); },
+    };
+    impl.addChatSubscriber(listener);
+    // Only Cap'n Web stubs have a local onRpcBroken hook. Native Workers RPC disposes the lease.
+    if (subscriber instanceof RpcStub) subscriber.onRpcBroken(unsubscribe);
+    subscriber.streamGeneration(impl.streamGeneration).catch(unsubscribe);
+
+    if (impl.isCybernestPrivateRuntime()) {
+      // A client can already have loaded a page even when it has no last-message timestamp.
+      const chatsWithWiki = new Set<number>();
+      for (const read of impl.storage.workWikiReads.list()) chatsWithWiki.add(read.chat);
+      for (const chat of chatsWithWiki) {
+        if (chatMeta.get(chat)) ordered(async () => { await visibility(chat, true, true); });
+      }
+    }
     if (startAfter !== undefined) {
       // Catch up on metadata changes.
       for (let meta of chatMeta.byLastActive.list({startAfter: startAfter.valueOf()})) {
@@ -15117,14 +15274,16 @@ class OverseerClientInterface extends RpcTarget
     if (startAfter !== undefined) {
       // Catch up on messages.
       for (let msg of chats.byTimestamp.list({startAfter: startAfter.valueOf()})) {
-        deliverMessage(msg);
+        deliverMessage(msg, true);
         ++replayCount;
       }
       // Messages establish the durable state that the corresponding metadata describes.
       for (let meta of changedChatMetadata) {
-        subscriber.metadata(impl.chatMetaForClient(meta)).catch(unsubscribe);
+        ordered(() => { subscriber.metadata(impl.chatMetaForClient(meta)).catch(unsubscribe); });
       }
     }
+
+    if (impl.isCybernestPrivateRuntime()) ordered(() => replayVisibility.clear());
 
     // Replay every currently retained (not-yet-materialized) change row so the subscriber can
     // reconstruct uncommitted chat content without a separate fetch. Rows a "changes" message
@@ -15133,9 +15292,8 @@ class OverseerClientInterface extends RpcTarget
     // are strictly newer than every materialized message of their generation). Delivered
     // unconditionally (no startAfter filtering): the client dedupes by (generation, revision).
     for (let row of this.impl.storage.chatChanges.list()) {
-      if (row.retired) continue;
-      subscriber.changeApplied(row.chatId, row.generation, row.revision, row.author, row.change,
-                               row.submission).catch(unsubscribe);
+      if (row.retired || (row.author.type !== "user" && this.impl.holdsWikiPreview(row.chatId))) continue;
+      listener.changeApplied(row);
       ++replayCount;
     }
 
@@ -15225,6 +15383,13 @@ class OverseerClientInterface extends RpcTarget
     this.impl.storage.chatContext.delete(chatId);
     for (let event of Array.from(this.impl.storage.chatNotifications.list({prefix: chatKeyPrefix(chatId)}))) {
       this.impl.storage.chatNotifications.deleteRecord(event);
+    }
+    const wikiReads = this.impl.storage.workWikiReads;
+    const readPage = {prefix: chatKeyPrefix(chatId), limit: 64};
+    for (;;) {
+      const batch = [...wikiReads.list(readPage)];
+      for (const read of batch) wikiReads.deleteRecord(read);
+      if (batch.length < readPage.limit) break;
     }
     // Buffer the checkpoints first: deleting invalidates the list cursor.
     for (let checkpoint of Array.from(
@@ -17084,7 +17249,7 @@ class ApprovalQueueImpl extends RpcTarget implements ApprovalQueue {
     if (!/^[a-f0-9]{64}$/u.test(use.signature) || !Array.isArray(use.query.scenes) || !Array.isArray(use.query.topics))
       throw new Error("Manager Knowledge invalid_input.");
     const from=Math.max(0,this.impl.nextChatSequencePeek(chat)-1);
-    this.impl.storage.workWikiReads.put({...use,chat,from});
+    this.impl.rememberWorkWikiRead({...use,chat,from});
   }
 
   getWorkNoteChat():number {

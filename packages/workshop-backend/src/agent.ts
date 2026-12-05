@@ -381,6 +381,7 @@ export interface AgentHooks {
   /** In-process output-file pinning against the running turn; never exposed to the agent or UI. */
   getWorktreeFileOid(chatId: number, id: WorkpieceId, path: string,
       turn: WorktreeTurnAccess): Promise<string | undefined>;
+  isCybernestPrivateRuntime?(): boolean;
   getChatAgentContext(chatId: number): AiChatAgentContext;
 
   /** Records attachments a provider refused, so later turns name them by path instead. */
@@ -2417,8 +2418,9 @@ async function runAgentPass(
       resource.name === "KNOWLEDGE" && resource.catalog?.entries.some(entry => entry.id === "work-note-wiki"));
   let listedResources = checkpoint?.alwaysAvailableResources ??
       agentContext.alwaysAvailableResources ?? currentResources;
-  let alwaysAvailable = listedResources.filter(listed =>
-      currentResources.some(current => current.name === listed.name));
+  const visibleResources = (resources: AlwaysAvailableResource[]) =>
+      resources.filter(resource => currentResources.some(current => current.name === resource.name));
+  let alwaysAvailable = visibleResources(listedResources);
   let alwaysAvailableResourcesPrompt = alwaysAvailable.length > 0
       ? formatAlwaysAvailableResourcesPrompt(alwaysAvailable) : "";
 
@@ -2427,7 +2429,9 @@ async function runAgentPass(
   let replayCatalogChange = (
       sequence: number, resources: AlwaysAvailableResource[], timestamp: number) => {
     let seen = seenAlwaysAvailableResources(listedResources, chatMessages, sequence);
-    let text = resources.map(resource => formatCatalogChange(resource, seen.get(resource.name)))
+    const available = hooks.isCybernestPrivateRuntime?.() ? visibleResources(resources) : resources;
+    if (!available.length) return;
+    let text = available.map(resource => formatCatalogChange(resource, seen.get(resource.name)))
         .join("\n\n");
     modelMessages.push(...makeReplayObservation(sequence, text, handle.model, timestamp));
   };

@@ -243,60 +243,52 @@ function NativeHomePageContent({ prompt }: HomeSearch) {
 }
 
 function CybernestHomePage() {
-  const { authenticatedApi } = useAuthenticatedApi()
+  const { authenticatedApi, currentUser, isCurrentUserConfirmed } = useAuthenticatedApi()
   const navigate = useNavigate()
-  const [state, setState] = useState<'loading' | 'empty' | 'preparing' | 'unknown'>('loading')
-  const prepareAttemptedRef = useRef(false)
+  const [state, setState] = useState<'loading' | 'empty' | 'preparing' | 'unknown' | 'emptyAfterPrepare'>('loading')
   const operationGenerationRef = useRef(0)
+  const managerKey = isCurrentUserConfirmed && currentUser?.id && `cybernest:default-workspace:pending:${currentUser.id}`
 
-  const observeDefaultWorkspace = useCallback(async (afterPrepare = false) => {
-    const api = authenticatedApi
+  const observeDefaultWorkspace = useCallback(async () => {
+    if (!managerKey) return
     const generation = ++operationGenerationRef.current
     setState('loading')
     try {
-      const id = await api.defaultWorkspace('observe')
+      const result = await authenticatedApi.inspectDefaultWorkspace()
       if (generation !== operationGenerationRef.current) return
-      if (id) {
-        await navigate({ to: '/workspace/$id', params: { id }, search: {} })
+      if (result.status === 'ready') {
+        await navigate({ to: '/workspace/$id', params: { id: result.id }, search: {} })
+      } else if (result.status === 'empty' && sessionStorage.getItem(managerKey)) {
+        setState('emptyAfterPrepare')
       } else {
-        setState(afterPrepare ? 'unknown' : 'empty')
+        setState(result.status)
       }
     } catch {
-      if (generation !== operationGenerationRef.current) return
-      setState('unknown')
+      if (generation === operationGenerationRef.current) setState('unknown')
     }
-  }, [authenticatedApi, navigate])
+  }, [authenticatedApi, managerKey, navigate])
 
-  useLayoutEffect(() => {
-    prepareAttemptedRef.current = false
-    operationGenerationRef.current++
-    return () => {
-      operationGenerationRef.current++
-    }
-  }, [authenticatedApi])
-
-  useEffect(() => {
-    void observeDefaultWorkspace()
-  }, [observeDefaultWorkspace])
+  useLayoutEffect(() => () => { operationGenerationRef.current++ }, [authenticatedApi, managerKey])
+  useEffect(() => { void observeDefaultWorkspace() }, [observeDefaultWorkspace])
 
   const prepareDefaultWorkspace = async () => {
-    if (prepareAttemptedRef.current) return
-    prepareAttemptedRef.current = true
-    const api = authenticatedApi
-    const generation = ++operationGenerationRef.current
-    setState('preparing')
+    if (!managerKey || state !== 'empty') return
+    const generation = operationGenerationRef.current
     try {
-      const id = await api.defaultWorkspace('prepare')
+      if (sessionStorage.getItem(managerKey)) return
+      sessionStorage.setItem(managerKey, '1')
+      setState('preparing')
+      const id = await authenticatedApi.defaultWorkspace('prepare')
       if (generation !== operationGenerationRef.current) return
       if (id) {
+        sessionStorage.removeItem(managerKey)
         await navigate({ to: '/workspace/$id', params: { id }, search: {} })
         return
       }
     } catch {
       if (generation !== operationGenerationRef.current) return
-      // An uncertain prepare is followed only by a read-only observation.
     }
-    await observeDefaultWorkspace(true)
+    await observeDefaultWorkspace()
   }
 
   return (
@@ -322,15 +314,23 @@ function CybernestHomePage() {
       ) : (
         <>
           <p role="alert" className="text-sm text-kumo-danger">
-            Workspace status is uncertain. Check again before preparing another workspace.
+            {state === 'emptyAfterPrepare'
+              ? 'No workspace exists now. The result of the previous preparation is unknown. Check again or acknowledge this before starting a new preparation.'
+              : 'Workspace status is uncertain. Check again or select a saved workspace.'}
           </p>
           <button
             type="button"
-            onClick={() => void observeDefaultWorkspace(prepareAttemptedRef.current)}
+            onClick={() => void observeDefaultWorkspace()}
             className="rounded-lg border border-kumo-line px-4 py-2 text-sm font-medium text-kumo-default hover:bg-kumo-tint"
           >
             Check workspace
           </button>
+          {state === 'emptyAfterPrepare' && managerKey && (
+            <button type="button" onClick={() => {
+              sessionStorage.removeItem(managerKey)
+              void observeDefaultWorkspace()
+            }}>Acknowledge previous attempt</button>
+          )}
         </>
       )}
     </div>

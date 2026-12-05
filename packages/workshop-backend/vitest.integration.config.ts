@@ -71,6 +71,8 @@ export default defineConfig({
   ],
   test: {
     include: ["__integration__/*.test.ts"],
+    // Cached module graphs can exceed the workerd WebSocket limit in a multi-file run.
+    fsModuleCache: false,
     // Asserts the pool actually started, rather than trusting a green run to mean workerd.
     setupFiles: ["@gadgets/scripts/assert-workerd"],
     // Whichever test runs first pays for workerd booting and instantiating the whole backend

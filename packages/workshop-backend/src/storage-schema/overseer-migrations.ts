@@ -29,7 +29,7 @@ import type { UserDurableObject } from "../user";
  * new workspace is born at (so it has nothing to migrate). The migrations themselves name
  * their versions literally, since each one's source and target are fixed for good.
  */
-export const OVERSEER_STORAGE_VERSION = 8;
+export const OVERSEER_STORAGE_VERSION = 9;
 
 /**
  * The most chat messages that migrateToBlueprintUpstreams() reads, over all of a workspace's
@@ -357,22 +357,25 @@ export function migrateToBlueprintUpstreams(host: OverseerMigrationHost): void {
  * names for good. Synchronous and atomic, like migrateToWorkpieceTypes.
  */
 export function migrateToSpawnerBindings(host: OverseerMigrationHost): void {
-  if (host.storage.version.get() !== 5) return;
+  const version = host.storage.version.get();
+  // The earlier Cybernest v6 rebuilt the work-note index but still stored spawner config.env.
+  if (version !== 5 && version !== 6) return;
   host.ctx.storage.transactionSync(() => {
     for (let record of Array.from(host.storage.gatekeepers.list())) {
       if (record.creationSpec?.type !== "agentSpawner") continue;
       // The stored config still has the `env` the current type omits (see AgentSpawnerConfig).
       let stored: Omit<AgentSpawnerConfig, "env"> & {env?: Record<string, WorkpieceId>} =
           record.creationSpec.config;
+      if (version === 6 && stored.env === undefined) continue;
       let {env = {}, ...config} = stored;
-      record.bindings = Object.fromEntries(Object.entries(env)
+      record.bindings ??= Object.fromEntries(Object.entries(env)
           .filter(([, target]) => host.storage.gadgets.get(target)?.type === "gadget" ||
                                   host.storage.gatekeepers.get(target))
           .map(([name, target]) => [name, {target}]));
       record.creationSpec = {...record.creationSpec, config};
       host.storage.gatekeepers.put(record);
     }
-    host.storage.version.put(6);
+    if (version === 5) host.storage.version.put(6);
   });
   host.logger.info("moved agent spawners' bindings", {
     event: "storage.migration.spawner-bindings.completed",
@@ -495,3 +498,12 @@ export function migrateToChatIndexes(host: OverseerMigrationHost): void {
 
 /** ObserverRecord.accountChoices as stored before version 8: a bare account id per gatekeeper. */
 type V7AccountChoices = {[gatekeeperId: number]: number};
+
+/** Version 8 -> 9 adds the index of undismissed work-note results to existing workspaces. */
+export function migrateToWorkNoteResultIndex(host: OverseerMigrationHost): void {
+  if (host.storage.version.get() !== 8) return;
+  host.ctx.storage.transactionSync(() => {
+    host.storage.workNoteOutbox.byUndismissed.rebuild();
+    host.storage.version.put(9);
+  });
+}

@@ -1,3 +1,4 @@
+import { visibleWikiChatMessage, wikiAllowsCheckpoint, type WorkWikiVisibility } from "@gadgets/workshop-shared/api";
 import { logRpcFailure, rpcFailureDescription } from "./rpcErrors";
 import { ChatNotificationsMenu } from "./features/notifications/ChatNotificationsMenu";
 import { unreadCountOf, useUnreadState } from "./features/notifications/UnreadStateBridge";
@@ -2550,6 +2551,9 @@ export type CompactionBoundary = NonNullable<AiChatHistoryPage["compacted"]>;
 interface ChatCache {
   chats: Map<number, AiChatMetadata>;
   messages: Map<number, AiChatMessage[]>;
+  wikiVisibility: Map<number, WorkWikiVisibility>;
+  historyPages: Map<number, Set<number | undefined>>;
+  wikiRefresh: Map<number, Set<number | undefined>>;
   // Compaction boundaries seen so far for each chat, oldest first. Every loaded page contributes
   // one, so a thread compacted several times shows a marker at each cut.
   compacted: Map<number, CompactionBoundary[]>;
@@ -2704,6 +2708,9 @@ function ChatInterface({
   const cacheRef = useRef<ChatCache>({
     chats: new Map(),
     messages: new Map(),
+    wikiVisibility: new Map(),
+    historyPages: new Map(),
+    wikiRefresh: new Map(),
     compacted: new Map(),
     actionMessages: new Map(),
     lastMessageTimestamp: null,
@@ -2890,19 +2897,25 @@ function ChatInterface({
   // in an older page and re-receiving a message the subscription already delivered are both
   // harmless. The page's boundary joins the ones already known, keyed by its cut so the same page
   // fetched twice contributes one marker.
-  const cacheHistoryPage = (chatId: number, page: AiChatHistoryPage) => {
+  const cacheHistoryPage = (chatId: number, page: AiChatHistoryPage, before?: number) => {
+    const { historyPages } = cacheRef.current;
+    if (!historyPages.has(chatId)) historyPages.set(chatId, new Set());
+    historyPages.get(chatId)!.add(before);
     let messages = cacheRef.current.messages.get(chatId);
     if (!messages) {
       messages = [];
       cacheRef.current.messages.set(chatId, messages);
     }
 
-    for (const msg of page.messages) {
+    const visibility = cacheRef.current.wikiVisibility.get(chatId);
+    for (const row of page.messages) {
+      const msg = visibleWikiChatMessage(row, visibility);
+      if (!msg) continue;
       messages[msg.sequence] = msg;
       indexActionMessage(msg);
     }
 
-    if (page.compacted) {
+    if (page.compacted && wikiAllowsCheckpoint(visibility, page.compacted.to)) {
       let boundaries = cacheRef.current.compacted.get(chatId) ?? [];
       cacheRef.current.compacted.set(chatId, [
         ...boundaries.filter(({to}) => to !== page.compacted!.to), page.compacted,
@@ -2926,10 +2939,12 @@ function ChatInterface({
   // subscriber is constructed once, while `overseer` and `cacheHistoryPage` are recreated each
   // render.
   const refreshBoundaryRef =
-    useRef<(chatId: number, beforeSequence?: number) => Promise<boolean>>(async () => false);
-  refreshBoundaryRef.current = async (chatId: number, beforeSequence?: number) => {
+    useRef<(chatId: number, beforeSequence?: number, current?: () => boolean) => Promise<boolean>>(async () => false);
+  refreshBoundaryRef.current = async (chatId, beforeSequence, current) => {
     try {
-      cacheHistoryPage(chatId, await overseer.getChatHistory(chatId, beforeSequence));
+      const page = await overseer.getChatHistory(chatId, beforeSequence);
+      if (current && !current()) return false;
+      cacheHistoryPage(chatId, page, beforeSequence);
       forceUpdate();
       return true;
     } catch (err) {
@@ -3640,6 +3655,9 @@ function ChatInterface({
       cacheRef.current.chats.delete(chatId);
       cacheRef.current.messages.delete(chatId);
       cacheRef.current.compacted.delete(chatId);
+      cacheRef.current.wikiVisibility.delete(chatId);
+      cacheRef.current.historyPages.delete(chatId);
+      cacheRef.current.wikiRefresh.delete(chatId);
       removeChatFromActionMessageIndex(chatId);
       provisionalRef.current.delete(chatId);
       answerKeysRef.current.delete(chatId);
@@ -3689,7 +3707,9 @@ function ChatInterface({
       scheduleUpdate();
     }
 
-    message(msg: AiChatMessage) {
+    message(record: AiChatMessage) {
+      const msg = visibleWikiChatMessage(record, cacheRef.current.wikiVisibility.get(record.chatId));
+      if (!msg) return;
       // Use sequence number as index to make this idempotent
       // This handles both duplicate subscriptions (React strict mode) and race conditions
 
@@ -3779,6 +3799,56 @@ function ChatInterface({
     }
 
     stream(chatId: number, event: AiChatStreamEvent) {
+      if (event.type === "workWikiVisibility") {
+        const { wikiVisibility, historyPages, wikiRefresh } = cacheRef.current;
+        const previous = wikiVisibility.get(chatId);
+        if (event.ranges.length) wikiVisibility.set(chatId, event);
+        else wikiVisibility.delete(chatId);
+
+        const relaxed = previous && (previous.ranges.some(old => !event.ranges.some(
+          range => range.from <= old.from && range.through >= old.through)) ||
+          event.retained.some(row => !previous.retained.some(old =>
+            old.sequence === row.sequence && old.message === row.message)));
+        const pending = wikiRefresh.get(chatId);
+        if (relaxed || pending) {
+          const pages = new Set(relaxed ? historyPages.get(chatId) ?? [undefined] : pending);
+          wikiRefresh.set(chatId, pages);
+          const current = () => wikiRefresh.get(chatId) === pages;
+          void (async () => {
+            for (const before of pages) {
+              if (!current()) return;
+              if (await refreshBoundaryRef.current(chatId, before, current)) {
+                pages.delete(before);
+                bumpChangesVersion(chatId);
+              }
+            }
+            if (current() && !pages.size) wikiRefresh.delete(chatId);
+          })();
+        }
+        if (!event.ranges.length) return;
+        const messages = cacheRef.current.messages.get(chatId);
+        if (messages) {
+          removeChatFromActionMessageIndex(chatId);
+          messages.forEach((row, index) => {
+            const visible = visibleWikiChatMessage(row, event);
+            if (visible) {
+              messages[index] = visible;
+              indexActionMessage(visible);
+            } else delete messages[index];
+          });
+        }
+        const boundaries = cacheRef.current.compacted.get(chatId);
+        if (boundaries) cacheRef.current.compacted.set(chatId, boundaries.filter(
+            boundary => wikiAllowsCheckpoint(event, boundary.to)));
+        provisionalRef.current.delete(chatId);
+        resetEditPreviews(chatId);
+        if (pruneChatChangeRows(chatChangeRowsRef.current, chatId, row => row.author.type === "user")) {
+          setLiveRowsVersion(previous => previous + 1);
+        }
+        bumpChangesVersion(chatId);
+        forceUpdate();
+        return;
+      }
       let provisional = provisionalRef.current.get(chatId);
 
       if (!provisional) {
@@ -4153,7 +4223,7 @@ function ChatInterface({
     try {
       const page = await overseer.getChatHistory(selectedChatId, oldestLoadedSequence);
       prependAnchorRef.current = messagesContainerRef.current?.scrollHeight;
-      cacheHistoryPage(selectedChatId, page);
+      cacheHistoryPage(selectedChatId, page, oldestLoadedSequence);
 
       // The page's own change-affecting messages now stand in for the boundary's merged update.
       bumpChangesVersion(selectedChatId);

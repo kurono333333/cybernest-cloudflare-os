@@ -21,6 +21,10 @@ class NoticeListener extends RpcTarget implements NotificationSubscriber {
     this.onNotice(notification)
   }
 
+  async workNoteResultsChanged() {
+    // Saved results remain in the outbox for the standard Cybernest workspace.
+  }
+
   [Symbol.dispose]() {
     this.onReleased()
   }
