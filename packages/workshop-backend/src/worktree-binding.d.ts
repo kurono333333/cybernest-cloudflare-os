@@ -1,12 +1,12 @@
 // This file declares the type of a worktree binding -- a binding that basically provides access
-// to a file tree, with git integration. An agent can create a worktree binding from a git commit,
-// then use its regular file-edit tooling to read and write the files in the worktree. It can also
+// to a file tree, with git integration. An agent can create an empty worktree or start from a
+// git commit, then use its regular file-edit tooling to read and write the files in the worktree. It can also
 // access the worktree programmatically in `executeCode` tool calls, where the binding has the API
 // defined below.
 //
 // Agents can create a worktree using the `createWorktree` tool call, similar to `createGadget`
-// but takes a commit ID. The commit ID can be obtained from various gatekeeper APIs, e.g. the
-// GitHub gatekeeper. Commits created on a worktree can then be pushed back to the gatekeeper.
+// but optionally takes a commit ID. Omit it to start empty, or obtain it from gatekeeper APIs
+// such as the GitHub gatekeeper. Commits created on a worktree can then be pushed back to the gatekeeper.
 //
 // Any code -- gadgets and agents alike -- can also create in-memory worktrees programmatically
 // through the `Git` binding, present as `env.GIT` in every environment (see git-binding.ts).
@@ -147,13 +147,15 @@ export interface Worktree {
    * Returns results in the format `grep -n` would return, intended to be viewed by a human or
    * agent. This format is useful if you just intend to console.log() it. Do not try to parse this
    * format; if you intend to operate on the result programmatically, use `structuredGrep()`
-   * instead.
+   * instead. At most about 1 MiB of matching lines is returned, with a note of how many more
+   * there were. A line over a million characters is not searched, and is noted instead.
    */
   grep(pattern: RegExp, path?: string | Array<string>): Promise<string>;
 
   /**
    * Like grep but returns a structured format useful for analyzing in code. The files `grep()`
-   * would skip with a note are reported in `errors`.
+   * would skip with a note are reported in `errors`. Throws if the matching lines would come to
+   * more than about 1 MiB: narrow the pattern or the path.
    */
   structuredGrep(pattern: RegExp, path?: string | Array<string>): Promise<StructuredGrepResult>;
 

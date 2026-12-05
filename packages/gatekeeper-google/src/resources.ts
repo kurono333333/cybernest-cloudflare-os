@@ -10,6 +10,7 @@ import { findResourceType } from "@gadgets/workshop-shared/gatekeeper";
 import type { AvatarImage, SupportedResource } from "@gadgets/workshop-shared/gatekeeper";
 import type { CalendarAvailabilityMode } from "./calendar-types";
 import { validateChatSpaceId, validateChatThreadId } from "./chat-api";
+import { validateGroupMemberAddress } from "./cloud-identity-api";
 import { validateGmailLabelName, validateGmailQueryForGrouping } from "./gmail-validate";
 
 /** Host serving the synthetic BigQuery resource URLs. */
@@ -32,6 +33,25 @@ export const GMAIL_RESOURCE: SupportedResource = {
   urlPattern: "https://mail.google.com/*",
   title: "Gmail Mailbox",
   description: "Read email and, after approval, send or manage messages, drafts, and labels.",
+  grantable: true,
+};
+
+/**
+ * Mail addressed to one Google Group, read from the connected account's own mailbox and shareable
+ * with the group's members (see `gmail-group.ts`).
+ *
+ * Its only scope is Cloud Identity's: the owner reads the mail with the Gmail grant they hold
+ * already, and a member who opens a shared gadget needs nothing more than to show their own
+ * membership. Its own type, not a Gmail view, so an admin can switch it off alone and a member is
+ * never asked for Gmail access.
+ */
+export const GOOGLE_GROUP_RESOURCE: SupportedResource = {
+  id: "group",
+  urlPattern: "https://groups.google.com/a/:domain/g/:name",
+  title: "Google Group",
+  description:
+      "Read mail addressed to one Google Group you're in, from your own inbox. Can be shared with " +
+      "the group's members, who see only that mail.",
   grantable: true,
 };
 
@@ -183,7 +203,7 @@ export const BIGQUERY_RESOURCE: SupportedResource = {
 /**
  * Files, folders, native Google Docs, Sheets and Slides, PDF text, any other file's bytes, and
  * comments available to the connected account; with read and write access, edits of Docs, Sheets
- * and Slides, comment writes, sharing and moves as well.
+ * and Slides, comment writes, sharing, moves and renames as well.
  *
  * Whole-account, not just My Drive: listings set `includeItemsFromAllDrives`, so a shared drive the
  * account belongs to is inside this grant.
@@ -196,19 +216,20 @@ export const GOOGLE_DRIVE_RESOURCE: SupportedResource = {
       "Find files you can open anywhere in Drive, including shared drives, and read Docs, Sheets, " +
       "Slides, PDFs, other files and comments. Connect all of Drive, or just one shared drive, " +
       "folder or file, as read only or as read and write, which also lets agents edit Docs, " +
-      "spreadsheets and presentations, comment on files, change who they are shared with and, " +
-      "in all of Drive or a folder, move them, each with your approval; a Doc, spreadsheet or " +
-      "presentation connected on its own can be edited, and a Doc commented on, with your " +
-      "approval, but none of them moved or shared. A connection request asks for read and write " +
-      "by adding ?access=write to the URL.",
+      "spreadsheets and presentations, comment on files, rename them, change who they are " +
+      "shared with and, in all of Drive or a folder, move them, each with your approval; a Doc, " +
+      "spreadsheet or presentation connected on its own can be edited, and a Doc commented on, " +
+      "with your approval, but none of them moved or shared. A connection request asks for read " +
+      "and write by adding ?access=write to the URL.",
   grantable: true,
 };
 
 /**
  * A selected Drive folder or shared-drive root, exposed through direct-child navigation, with its
  * direct children's comments; with read and write access, edits of Docs, Sheets and Slides,
- * comment writes, sharing and moves within it. Creating one (see GatekeeperVendor.createResource())
- * makes an empty folder where its approver chooses.
+ * comment writes, sharing, moves and renames within it, and renaming the folder itself unless it
+ * is the top level of My Drive or a shared drive. Creating one (see
+ * GatekeeperVendor.createResource()) makes an empty folder where its approver chooses.
  */
 export const GOOGLE_DRIVE_FOLDER_RESOURCE: SupportedResource = {
   id: "drive-folder",
@@ -218,9 +239,10 @@ export const GOOGLE_DRIVE_FOLDER_RESOURCE: SupportedResource = {
       "Browse a selected folder or shared drive, search its direct children, and read native " +
       "Google Docs, Sheets and Slides, PDFs as text, any other file's content as bytes, and " +
       "comments. A read and write connection also lets agents edit its Docs, spreadsheets and " +
-      "presentations, comment on its files, move them within it and change who they are shared " +
-      "with, each with your approval; a connection request asks for one by adding ?access=write " +
-      "to the URL.",
+      "presentations, comment on its files, move them within it, rename them or the selected " +
+      "folder itself (except the top level of My Drive or a shared drive) and change who they " +
+      "are shared with, each with your approval; a connection request asks for one by adding " +
+      "?access=write to the URL.",
   grantable: true,
   creatable: true,
   creationConfigurator: true,
@@ -230,7 +252,7 @@ export const GOOGLE_DRIVE_FOLDER_RESOURCE: SupportedResource = {
 
 /**
  * Metadata, comments and content of one immutable Drive file; with read and write access, edits
- * of a Doc, spreadsheet or presentation, comment writes and sharing.
+ * of a Doc, spreadsheet or presentation, comment writes, sharing and renaming it.
  */
 export const GOOGLE_DRIVE_FILE_RESOURCE: SupportedResource = {
   id: "drive-file",
@@ -240,8 +262,9 @@ export const GOOGLE_DRIVE_FILE_RESOURCE: SupportedResource = {
       "Read metadata, comments and, for a native Google Doc, Sheet or Slides presentation, " +
       "content from one Drive file, its text when it is a PDF, or otherwise its content as " +
       "bytes. A read and write connection also lets agents edit the file when it is a Doc, " +
-      "spreadsheet or presentation, comment on it and change who it is shared with, each with " +
-      "your approval; a connection request asks for one by adding ?access=write to the URL.",
+      "spreadsheet or presentation, comment on it, rename it and change who it is shared with, " +
+      "each with your approval; a connection request asks for one by adding ?access=write to " +
+      "the URL.",
   grantable: true,
   groupedWith: "drive",
 };
@@ -314,6 +337,10 @@ export const RESOURCE_SCOPES: {resource: SupportedResource, scopes: string[]}[] 
       "https://www.googleapis.com/auth/gmail.labels",
       "https://www.googleapis.com/auth/gmail.modify",
     ],
+  },
+  {
+    resource: GOOGLE_GROUP_RESOURCE,
+    scopes: ["https://www.googleapis.com/auth/cloud-identity.groups.readonly"],
   },
   {
     resource: GOOGLE_DOC_RESOURCE,
@@ -450,13 +477,15 @@ export const SHARED_DRIVES_GRANT = "https://drive.google.com/drive/shared-drives
  * folder; a new folder is made in place, My Drive included.
  *
  * Private, as {@link OFFICE_IMPORT_GRANT} is, and asked for only by the creation configurator, so
- * an approver who keeps a new Doc, Sheet or Presentation in My Drive is never asked for it.
+ * an approver who keeps a new Doc, Sheet or Presentation in My Drive is never asked for it. One
+ * whose Drive consent allowed {@link DRIVE_WRITES_GRANT} holds it already.
  */
 export const CREATED_FILES_GRANT = "https://drive.google.com/drive/created-files";
 
 /**
  * The grant that lets a read and write Drive binding change files: full `drive`, because comment
- * writes, sharing and moves need it and `drive.file` does not reach a file picked in Drive.
+ * writes, sharing, moves and renames need it and `drive.file` does not reach a file picked in
+ * Drive.
  *
  * Private, as {@link OFFICE_IMPORT_GRANT} is. Every consent that asks for a Google Drive resource
  * asks for it too ({@link withDriveWrites}); the Drive connect dialog's Allow changes action asks
@@ -466,10 +495,18 @@ export const CREATED_FILES_GRANT = "https://drive.google.com/drive/created-files
  * write.
  * The token it yields reaches every file the account can, so a binding's scope and access level
  * stay enforced by the gatekeeper's code. Its scope also covers, through {@link SCOPE_COVERED_BY},
- * the `spreadsheets`, `drive.file` and `drive.readonly` requirements of grants the account has
- * recorded, which then count as held.
+ * the `spreadsheets`, `drive.file` and `drive.readonly` requirements of the resources the account
+ * has recorded and of every private grant, which then count as held.
  */
 export const DRIVE_WRITES_GRANT = "https://drive.google.com/drive/writes";
+
+/**
+ * The grant a Google Group connection reads the owner's mail with: `gmail.readonly`, since the
+ * binding only reads. Private, as {@link OFFICE_IMPORT_GRANT} is, and asked for only by the Google
+ * Group dialog's Allow access button, from an owner who holds no Gmail Mailbox grant; one who does
+ * is never asked, since that grant's scopes read mail too.
+ */
+export const GROUP_MAIL_GRANT = "https://groups.google.com/mail";
 
 /** Grants requested and recorded like resources, but never bindable or shown to the Workshop. */
 const PRIVATE_GRANT_SCOPES: {urlPattern: string, scopes: string[]}[] = [
@@ -477,6 +514,7 @@ const PRIVATE_GRANT_SCOPES: {urlPattern: string, scopes: string[]}[] = [
   { urlPattern: SHARED_DRIVES_GRANT, scopes: [DRIVE_READONLY_SCOPE] },
   { urlPattern: CREATED_FILES_GRANT, scopes: [DRIVE_FILE_SCOPE] },
   { urlPattern: DRIVE_WRITES_GRANT, scopes: [DRIVE_READWRITE_SCOPE] },
+  { urlPattern: GROUP_MAIL_GRANT, scopes: ["https://www.googleapis.com/auth/gmail.readonly"] },
 ];
 
 /** Every grant's scopes, resources first: what consent asks for and what coverage is checked on. */
@@ -587,6 +625,12 @@ const SCOPE_COVERED_BY: Record<string, readonly string[]> = {
   "https://www.googleapis.com/auth/chat.users.readstate.readonly": [
     "https://www.googleapis.com/auth/chat.users.readstate",
   ],
+  "https://www.googleapis.com/auth/cloud-identity.groups.readonly": [
+    "https://www.googleapis.com/auth/cloud-identity.groups",
+  ],
+  "https://www.googleapis.com/auth/gmail.readonly": [
+    "https://www.googleapis.com/auth/gmail.modify", "https://mail.google.com/",
+  ],
 };
 
 function oauthScopeCovers(required: string, granted: ReadonlySet<string>): boolean {
@@ -669,14 +713,18 @@ export function recordedResourceUrlPatterns(grant: RecordedResourceGrant): strin
 }
 
 /**
- * The subset of {@link recordedResourceUrlPatterns} whose every OAuth scope is currently held.
+ * The subset of {@link recordedResourceUrlPatterns} whose every OAuth scope is currently held, and
+ * every private grant whose scopes are held, recorded or not: a private grant asks for nothing but
+ * scopes, so an account that allowed full `drive` is not asked again for the `drive.file` of
+ * {@link CREATED_FILES_GRANT}.
  *
  * This is what `ensureResources` decides against, so it fails closed: a scope the user declined,
  * or one a resource gained after it was granted, retracts the grant that needed it and re-prompts.
  */
 export function grantedResourceUrlPatterns(grant: RecordedResourceGrant): string[] {
   if (grant.oauthScopes === undefined) return [...LEGACY_GRANTED_RESOURCE_URL_PATTERNS];
-  return resourcesCoveredByScopes(recordedResourceUrlPatterns(grant), grant.oauthScopes);
+  return resourcesCoveredByScopes(
+    [...recordedResourceUrlPatterns(grant), ...PRIVATE_GRANT_PATTERNS], grant.oauthScopes);
 }
 
 /** The query parameter of a Drive resource URL that carries the connection's access level. */
@@ -691,6 +739,7 @@ export type DriveAccessLevel = "write";
 /** A resource URL resolved to the binding parameters its gatekeeper takes. */
 export type ResourceTarget =
   | { kind: "gmail"; searchQuery?: string; labelName?: string }
+  | { kind: "group"; groupAddress: string; outsideSenders?: true }
   | { kind: "doc"; documentId: string }
   | { kind: "sheets"; spreadsheetId: string }
   | { kind: "slides"; presentationId: string }
@@ -711,6 +760,7 @@ export type ResourceTarget =
 /** The grantable resource each {@link ResourceTarget} kind belongs to. */
 export const RESOURCE_BY_KIND: Record<ResourceTarget["kind"], SupportedResource> = {
   gmail: GMAIL_RESOURCE,
+  group: GOOGLE_GROUP_RESOURCE,
   doc: GOOGLE_DOC_RESOURCE,
   sheets: GOOGLE_SHEETS_RESOURCE,
   slides: GOOGLE_SLIDES_RESOURCE,
@@ -798,6 +848,7 @@ export function parseResourceUrl(url: string): ResourceTarget {
 
   switch (parsed.hostname) {
     case "mail.google.com": return parseGmailUrl(parsed);
+    case "groups.google.com": return parseGroupsUrl(parsed);
     case "docs.google.com": return parseDocsUrl(parsed);
     case "calendar.google.com": return parseCalendarUrl(parsed);
     case BIGQUERY_HOST: return parseBigQueryUrl(parsed);
@@ -844,6 +895,43 @@ function parseGmailUrl(parsed: URL): ResourceTarget {
       "Unsupported Gmail view. Connect the inbox, an explicit search, or an explicit label.");
   }
   return { kind: "gmail" };
+}
+
+/** What a Google Group URL ends in when the group takes mail from outside its own domain. */
+const GROUP_OUTSIDE_SENDERS = "?senders=anyone";
+
+/**
+ * A Workspace group's page in Google Groups, `/a/<domain>/g/<name>`, which is its address.
+ * `?senders=anyone` says the group takes mail from outside its own domain, so such mail that
+ * names the group is shown at once rather than only as a reply (see `gmail-group-admission.ts`);
+ * without it the binding is the stricter one. The URL is the binding, so any other query string
+ * and any fragment, which would make two spellings of one binding, is refused rather than ignored.
+ */
+function parseGroupsUrl(parsed: URL): ResourceTarget {
+  if ((parsed.search && parsed.search !== GROUP_OUTSIDE_SENDERS) || parsed.hash) {
+    throw new Error(
+      `A Google Groups resource URL takes no query string but ${GROUP_OUTSIDE_SENDERS}, and no fragment.`);
+  }
+  if (parsed.pathname.startsWith("/g/")) {
+    throw new Error(
+      "Only Workspace groups, at groups.google.com/a/<domain>/g/<name>, can be connected.");
+  }
+  let match = /^\/a\/([^/]+)\/g\/([^/]+)\/?$/.exec(parsed.pathname);
+  if (!match) throw new Error(`Unsupported Google Groups resource URL: ${describeUrl(parsed)}`);
+  let groupAddress = `${decodeURIComponent(match[2])}@${decodeURIComponent(match[1])}`.toLowerCase();
+  validateGroupMemberAddress(groupAddress);
+  return { kind: "group", groupAddress, ...(parsed.search ? { outsideSenders: true as const } : {}) };
+}
+
+/**
+ * The resource URL of the Google Group at `address`, taking mail from outside its domain or not,
+ * as {@link parseResourceUrl} reads it back.
+ */
+export function groupResourceUrl(address: string, outsideSenders = false): string {
+  validateGroupMemberAddress(address);
+  let at = address.lastIndexOf("@");
+  return `https://groups.google.com/a/${encodeURIComponent(address.slice(at + 1))}/g/` +
+    encodeURIComponent(address.slice(0, at)) + (outsideSenders ? GROUP_OUTSIDE_SENDERS : "");
 }
 
 function parseDocsUrl(parsed: URL): ResourceTarget {

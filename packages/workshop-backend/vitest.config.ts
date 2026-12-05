@@ -13,17 +13,23 @@ import capnwebValidate from 'capnweb-validate/vite'
 // match on the *import path*: resolving here keeps vite from realpathing the id, which for a
 // symlinked .txt (the binding .txts are symlinks to their .d.ts) would dodge the load hook
 // below and fall through to the TypeScript pipeline.
+// Keep static source assertions as text through the RPC TypeScript transform.
+const rawTypeScriptPrefix = '\0raw-typescript:'
 const textModules: Plugin = {
   name: 'text-modules',
   enforce: 'pre',
   resolveId(source, importer) {
+    if (source.endsWith('.ts?raw') && importer !== undefined) {
+      return rawTypeScriptPrefix + path.resolve(path.dirname(importer), source.slice(0, -4)) + '.txt'
+    }
     if (source.endsWith('.txt') && importer !== undefined) {
       return path.resolve(path.dirname(importer), source)
     }
   },
   load(id) {
     if (id.endsWith('.txt')) {
-      return `export default ${JSON.stringify(readFileSync(id, 'utf-8'))};`
+      const file = id.startsWith(rawTypeScriptPrefix) ? id.slice(rawTypeScriptPrefix.length, -4) : id
+      return `export default ${JSON.stringify(readFileSync(file, 'utf-8'))};`
     }
   },
 }

@@ -19,6 +19,8 @@ const WAKE_PROBE_MIN_IDLE_MS = 15_000
 const serverConfig = {
   authVendors: [],
   passwordAuthEnabled: true,
+  authMode: 'token',
+  snapshotSharingEnabled: false,
   cloudflareLimitsEnabled: false,
   signupsEnabled: true,
   userSearchEnabled: true,

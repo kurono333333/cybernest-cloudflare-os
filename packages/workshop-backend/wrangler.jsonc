@@ -47,6 +47,8 @@
       "binding": "LOADER"
     }
   ],
+  "minify": true,
+  "upload_source_maps": true,
   "vars": {
     "CYBERNEST_PRIVATE_MANAGER_RUNTIME": "true"
   },

@@ -33,6 +33,7 @@
     "./response-body": "./src/response-body.ts",
     "./serial-queue": "./src/serial-queue.ts",
     "./simulation": "./src/simulation.ts",
+    "./simulation-store": "./src/simulation-store.ts",
     "./single-flight": "./src/single-flight.ts",
     "./subresource-ids": "./src/subresource-ids.ts"
   },
@@ -45,13 +46,14 @@
     "@gadgets/observability": "workspace:*",
     "@gadgets/workshop-shared": "workspace:*",
     "diff": "catalog:",
-    "jose": "^6.2.16"
+    "jose": "^6.2.18"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "catalog:",
     "@cloudflare/workers-types": "catalog:",
     "@gadgets/scripts": "workspace:*",
     "fast-check": "catalog:",
+    "playwright": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:"
   }

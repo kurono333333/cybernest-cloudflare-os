@@ -2,7 +2,7 @@ import { launch, type Page } from "@cloudflare/puppeteer";
 import { RpcSession, RpcStub, RpcTarget, type RpcTransport } from "capnweb";
 import { validateRpc } from "capnweb-validate";
 import { createLogger } from "@gadgets/observability/logger";
-import type { GadgetExportFormat, GadgetHost, UiBundle } from "@gadgets/workshop-shared/api";
+import type { GadgetExportFormat, GadgetFocus, GadgetHost, UiBundle } from "@gadgets/workshop-shared/api";
 import { prepareUiPage } from "@gadgets/workshop-shared/ui-page";
 import BROWSER_EXPORT_RUNTIME from "./generated/browser-export-runtime.txt";
 import CAPNWEB_MODULE from "./generated/capnweb-module.txt";
@@ -131,9 +131,17 @@ export class BrowserRpcTransport implements RpcTransport {
   }
 }
 
-/** A browser-mode export as a Gadget UI's host. There is no Workshop UI around the page. */
+/**
+ * A browser-mode export as a Gadget UI's host. There is no Workshop UI around the page, so there is
+ * no focus to track and no spot to return to.
+ */
 @validateRpc()
 class ExportGadgetHost extends RpcTarget implements GadgetHost {
+  reportFocus(_focus: GadgetFocus | null): void {}
+
+  // Never calls `navigate`, which Cap'n Web disposes when this returns.
+  async onNavigate(_navigate: (anchor: string) => boolean | Promise<boolean>): Promise<void> {}
+
   // No chat sidebar to open it in.
   async openAgentChat(_chatToken: string): Promise<void> {}
 }
@@ -174,10 +182,11 @@ function scriptUrl(source: string): string {
 
 const CAPNWEB_URL = scriptUrl(CAPNWEB_MODULE);
 
-function makeExportHtml(bundle: UiBundle, formatId: string): string {
+function makeExportHtml(bundle: UiBundle, formatId: string, renderMode?: "snapshot"): string {
   let { entryUrl, callsMain, importMap } = prepareUiPage(bundle, CAPNWEB_URL);
   let runtimeUrl = scriptUrl(
       `globalThis.gadgetExportFormatId = ${JSON.stringify(formatId)};\n` +
+      (renderMode ? `globalThis.gadgetRenderMode = ${JSON.stringify(renderMode)};\n` : "") +
       `globalThis.__workshopExportClientUrl = ${JSON.stringify(entryUrl)};\n` +
       `globalThis.__workshopExportCallsMain = ${callsMain};\n` +
       BROWSER_EXPORT_RUNTIME);
@@ -195,7 +204,8 @@ function makeExportHtml(bundle: UiBundle, formatId: string): string {
 }
 
 /**
- * Renders a Gadget's browser-mode export and streams the bytes back.
+ * Renders a Gadget's browser-mode export and streams the bytes back. `renderMode` is set for a
+ * snapshot, and the client reads it as `globalThis.gadgetRenderMode`.
  *
  * Takes ownership of `gadget` and disposes it once the export settles. The
  * returned stream must be consumed or cancelled: the browser session stays open
@@ -207,6 +217,7 @@ export async function renderGadgetInBrowser(
   documentTitle: string,
   gadget: RpcStub<any>,
   format: GadgetExportFormat,
+  renderMode?: "snapshot",
 ): Promise<ReadableStream<Uint8Array>> {
   const deadline = createExportDeadline("Browser export timed out.");
 
@@ -259,7 +270,7 @@ export async function renderGadgetInBrowser(
               status: 200,
               contentType: "text/html",
               headers: {"Content-Security-Policy": EXPORT_DOCUMENT_CSP},
-              body: makeExportHtml(bundle, format.id),
+              body: makeExportHtml(bundle, format.id, renderMode),
             });
           } else {
             void request.abort();

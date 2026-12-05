@@ -1,17 +1,22 @@
 import { describe, expect, it } from "vitest";
 import {
-  BIGQUERY_RESOURCE, DRIVE_WRITES_GRANT, GMAIL_RESOURCE, GOOGLE_CALENDAR_RESOURCE,
+  BIGQUERY_RESOURCE, CREATED_FILES_GRANT, DRIVE_WRITES_GRANT, GMAIL_RESOURCE, GOOGLE_CALENDAR_RESOURCE,
   GOOGLE_CHAT_RESOURCE, GOOGLE_CHAT_SPACE_RESOURCE, GOOGLE_CHAT_THREAD_RESOURCE,
   GOOGLE_DOC_RESOURCE, GOOGLE_DRIVE_FILE_RESOURCE, GOOGLE_DRIVE_FOLDER_RESOURCE,
-  GOOGLE_DRIVE_RESOURCE, GOOGLE_SHEETS_RESOURCE, GOOGLE_SLIDES_RESOURCE, IDENTITY_SCOPES,
+  GOOGLE_DRIVE_RESOURCE, GOOGLE_GROUP_RESOURCE, GOOGLE_SHEETS_RESOURCE, GOOGLE_SLIDES_RESOURCE,
+  GROUP_MAIL_GRANT, IDENTITY_SCOPES,
   LEGACY_GRANTED_RESOURCE_URL_PATTERNS, OFFICE_IMPORT_GRANT, RESOURCE_BY_KIND, RESOURCE_SCOPES,
   SCOPE_DERIVED_RESOURCE_URL_PATTERNS, SHARED_DRIVES_GRANT, SUPPORTED_RESOURCES, creatableKind,
-  driveResourceUrl, grantedResourceUrlPatterns, hasDriveResourceGrant, isPrivateGrant,
+  driveResourceUrl, grantedResourceUrlPatterns, groupResourceUrl, hasDriveResourceGrant, isPrivateGrant,
   nativeFileUrl, parseResourceUrl,
   recordedResourceUrlPatterns, resourceUrlPatternsToOAuthScopes, resourcesCoveredByScopes,
   validateResourceUrlPatterns, withDriveWrites,
 } from "../src/resources";
 import type { DriveResourceTarget } from "../src/resources";
+
+/** The resources `grant` holds, leaving out the private grants its scopes also cover. */
+const grantedResources = (grant: Parameters<typeof grantedResourceUrlPatterns>[0]) =>
+  grantedResourceUrlPatterns(grant).filter(pattern => !isPrivateGrant(pattern));
 
 /** The message `parseResourceUrl` rejects `url` with. Fails the test if it accepts it. */
 function messageFor(url: string): string {
@@ -29,6 +34,7 @@ describe("resource declarations", () => {
   it("pins every grantable resource's urlPattern", () => {
     expect(SUPPORTED_RESOURCES.map(r => r.urlPattern)).toEqual([
       "https://mail.google.com/*",
+      "https://groups.google.com/a/:domain/g/:name",
       "https://docs.google.com/document/d/:docId/*",
       "https://docs.google.com/spreadsheets/d/:spreadsheetId/*",
       "https://docs.google.com/presentation/d/:presentationId/*",
@@ -68,27 +74,29 @@ describe("resource declarations", () => {
       "Find files you can open anywhere in Drive, including shared drives, and read Docs, Sheets, " +
       "Slides, PDFs, other files and comments. Connect all of Drive, or just one shared drive, " +
       "folder or file, as read only or as read and write, which also lets agents edit Docs, " +
-      "spreadsheets and presentations, comment on files, change who they are shared with and, " +
-      "in all of Drive or a folder, move them, each with your approval; a Doc, spreadsheet or " +
-      "presentation connected on its own can be edited, and a Doc commented on, with your " +
-      "approval, but none of them moved or shared. A connection request asks for read and write " +
-      "by adding ?access=write to the URL.",
+      "spreadsheets and presentations, comment on files, rename them, change who they are " +
+      "shared with and, in all of Drive or a folder, move them, each with your approval; a Doc, " +
+      "spreadsheet or presentation connected on its own can be edited, and a Doc commented on, " +
+      "with your approval, but none of them moved or shared. A connection request asks for read " +
+      "and write by adding ?access=write to the URL.",
     );
     expect(GOOGLE_DOC_RESOURCE.description).toBe("Read, edit and comment on documents you choose.");
     expect(GOOGLE_DRIVE_FOLDER_RESOURCE.description).toBe(
       "Browse a selected folder or shared drive, search its direct children, and read native " +
       "Google Docs, Sheets and Slides, PDFs as text, any other file's content as bytes, and " +
       "comments. A read and write connection also lets agents edit its Docs, spreadsheets and " +
-      "presentations, comment on its files, move them within it and change who they are shared " +
-      "with, each with your approval; a connection request asks for one by adding ?access=write " +
-      "to the URL.",
+      "presentations, comment on its files, move them within it, rename them or the selected " +
+      "folder itself (except the top level of My Drive or a shared drive) and change who they " +
+      "are shared with, each with your approval; a connection request asks for one by adding " +
+      "?access=write to the URL.",
     );
     expect(GOOGLE_DRIVE_FILE_RESOURCE.description).toBe(
       "Read metadata, comments and, for a native Google Doc, Sheet or Slides presentation, " +
       "content from one Drive file, its text when it is a PDF, or otherwise its content as " +
       "bytes. A read and write connection also lets agents edit the file when it is a Doc, " +
-      "spreadsheet or presentation, comment on it and change who it is shared with, each with " +
-      "your approval; a connection request asks for one by adding ?access=write to the URL.",
+      "spreadsheet or presentation, comment on it, rename it and change who it is shared with, " +
+      "each with your approval; a connection request asks for one by adding ?access=write to " +
+      "the URL.",
     );
 
     for (let { description } of [
@@ -377,6 +385,12 @@ describe("resourcesCoveredByScopes", () => {
       .toEqual([]);
   });
 
+  it("covers a Google Group with the read-write groups scope", () => {
+    expect(resourcesCoveredByScopes([GOOGLE_GROUP_RESOURCE.urlPattern],
+        ["https://www.googleapis.com/auth/cloud-identity.groups"]))
+      .toEqual([GOOGLE_GROUP_RESOURCE.urlPattern]);
+  });
+
   // The whole point of recording the consented set: a resource the user never chose stays out
   // even when the scopes they did consent to happen to cover it.
   it("reports only the resources that were actually consented to", () => {
@@ -491,6 +505,47 @@ describe("validateResourceUrlPatterns", () => {
 });
 
 describe("parseResourceUrl", () => {
+  describe("Google Groups", () => {
+    it("reads a Workspace group's page as the group's address, lowercase", () => {
+      expect(parseResourceUrl("https://groups.google.com/a/Example.com/g/Team-Launch"))
+        .toEqual({ kind: "group", groupAddress: "team-launch@example.com" });
+      expect(parseResourceUrl("https://groups.google.com/a/example.com/g/o%27brien%2Bteam/"))
+        .toEqual({ kind: "group", groupAddress: "o'brien+team@example.com" });
+    });
+
+    it("refuses a name that isn't one plain address", () => {
+      expect(() => parseResourceUrl("https://groups.google.com/a/example.com/g/a%2Cb"))
+        .toThrow("Expected one lowercase email address.");
+    });
+
+    it("reads ?senders=anyone as a group that takes outside mail, and nothing else in a query", () => {
+      const url = "https://groups.google.com/a/example.com/g/team?senders=anyone";
+      expect(parseResourceUrl(url)).toEqual({ kind: "group", groupAddress: "team@example.com", outsideSenders: true });
+      expect(groupResourceUrl("team@example.com", true)).toBe(url);
+      for (const query of ["?senders=", "?senders=everyone", "?senders=anyone&x=1", "?x=1&senders=anyone", "?Senders=anyone"]) {
+        expect(() => parseResourceUrl(`https://groups.google.com/a/example.com/g/team${query}`), query)
+          .toThrow("takes no query string but ?senders=anyone");
+      }
+    });
+
+    it("refuses a second spelling of the same group", () => {
+      expect(() => parseResourceUrl("https://groups.google.com/a/example.com/g/team?x=1"))
+        .toThrow("takes no query string but ?senders=anyone, and no fragment");
+      expect(() => parseResourceUrl("https://groups.google.com/a/example.com/g/team#members"))
+        .toThrow("takes no query string but ?senders=anyone, and no fragment");
+    });
+
+    it("explains that a consumer group can't be connected", () => {
+      expect(() => parseResourceUrl("https://groups.google.com/g/team"))
+        .toThrow("Only Workspace groups");
+    });
+
+    it("writes the URL it reads", () => {
+      expect(parseResourceUrl(groupResourceUrl("o'brien+team@example.com")))
+        .toEqual({ kind: "group", groupAddress: "o'brien+team@example.com" });
+    });
+  });
+
   describe("unsupported URLs", () => {
     // Regression: Gmail used to be the fallback branch, so any unrecognised Google URL minted a
     // full mailbox binding. The caller derives the resource -- and hence the admin disable check
@@ -498,7 +553,8 @@ describe("parseResourceUrl", () => {
     it.each([
       "https://drive.google.com/drive/folders/",
       "https://drive.google.com/file/d/abc",
-      "https://groups.google.com/g/team",
+      "https://groups.google.com/",
+      "https://groups.google.com/a/example.com/g/team/members",
       "https://mail.google.com.evil.example/",
       "https://example.com/",
     ])("rejects %s instead of falling back to Gmail", url => {
@@ -550,8 +606,8 @@ describe("parseResourceUrl", () => {
       });
 
       it("names only the host for an unsupported one", () => {
-        expect(messageFor("https://groups.google.com/g/team?invite=sekrit"))
-          .toBe("Unsupported Google resource URL host: groups.google.com");
+        expect(messageFor("https://keep.google.com/u/0/?invite=sekrit"))
+          .toBe("Unsupported Google resource URL host: keep.google.com");
       });
 
       it("names only the scheme for a non-https URL", () => {
@@ -812,7 +868,7 @@ describe("recorded account grants", () => {
       resourceUrlPatterns: [GOOGLE_DRIVE_RESOURCE.urlPattern],
       oauthScopes: resourceUrlPatternsToOAuthScopes([GOOGLE_DRIVE_RESOURCE.urlPattern]),
     };
-    expect(grantedResourceUrlPatterns(grant)).toEqual([GOOGLE_DRIVE_RESOURCE.urlPattern]);
+    expect(grantedResources(grant)).toEqual([GOOGLE_DRIVE_RESOURCE.urlPattern]);
     expect(recordedResourceUrlPatterns(grant)).toEqual([GOOGLE_DRIVE_RESOURCE.urlPattern]);
   });
 
@@ -827,7 +883,7 @@ describe("recorded account grants", () => {
         SUPPORTED_RESOURCES.map(resource => resource.urlPattern)),
     };
     expect(recordedResourceUrlPatterns(grant)).toEqual(SCOPE_DERIVED_RESOURCE_URL_PATTERNS);
-    expect(grantedResourceUrlPatterns(grant)).toEqual(SCOPE_DERIVED_RESOURCE_URL_PATTERNS);
+    expect(grantedResources(grant)).toEqual(SCOPE_DERIVED_RESOURCE_URL_PATTERNS);
   });
 
   // The inference is the whole of what a scope-only account states, so a reconnect must not widen
@@ -836,7 +892,7 @@ describe("recorded account grants", () => {
   it("requests only what a scope-only account's scopes already cover", () => {
     const grant = { oauthScopes: resourceUrlPatternsToOAuthScopes([GMAIL_RESOURCE.urlPattern]) };
     expect(recordedResourceUrlPatterns(grant)).toEqual([GMAIL_RESOURCE.urlPattern]);
-    expect(grantedResourceUrlPatterns(grant)).toEqual([GMAIL_RESOURCE.urlPattern]);
+    expect(grantedResources(grant)).toEqual([GMAIL_RESOURCE.urlPattern]);
   });
 
   // Calendar gained calendar.events.freebusy after this generation was written. Its earlier scopes
@@ -864,7 +920,7 @@ describe("recorded account grants", () => {
       oauthScopes: resourceUrlPatternsToOAuthScopes([GMAIL_RESOURCE.urlPattern]),
     };
     expect(recordedResourceUrlPatterns(grant)).toEqual([GMAIL_RESOURCE.urlPattern]);
-    expect(grantedResourceUrlPatterns(grant)).toEqual([GMAIL_RESOURCE.urlPattern]);
+    expect(grantedResources(grant)).toEqual([GMAIL_RESOURCE.urlPattern]);
   });
 
   it("carries a grant recorded under a pattern a later deploy renamed", () => {
@@ -939,12 +995,14 @@ describe("Office import grant", () => {
         oauthScopes: resourceUrlPatternsToOAuthScopes(resourceUrlPatterns),
       };
       let granted = grantedResourceUrlPatterns(grant);
-      expect(granted.toSorted()).toEqual(resourceUrlPatterns.toSorted());
+      expect(granted).toEqual(expect.arrayContaining(resourceUrlPatterns));
+      expect(grantedResources(grant).toSorted())
+        .toEqual(resourceUrlPatterns.filter(pattern => !isPrivateGrant(pattern)).toSorted());
       expect(hasDriveResourceGrant(granted)).toBe(false);
     }
     // An account recorded before it named its resources infers only what predates recording.
     let scopeOnly = { oauthScopes: resourceUrlPatternsToOAuthScopes([OFFICE_IMPORT_GRANT]) };
-    expect(grantedResourceUrlPatterns(scopeOnly)).toEqual([]);
+    expect(grantedResources(scopeOnly)).toEqual([]);
     expect(recordedResourceUrlPatterns(scopeOnly)).toEqual([]);
   });
 
@@ -960,6 +1018,26 @@ describe("Office import grant", () => {
     let declined = { ...grant, oauthScopes: resourceUrlPatternsToOAuthScopes([GOOGLE_SHEETS_RESOURCE.urlPattern]) };
     expect(grantedResourceUrlPatterns(declined)).toEqual([GOOGLE_SHEETS_RESOURCE.urlPattern]);
     expect(recordedResourceUrlPatterns(declined)).toContain(OFFICE_IMPORT_GRANT);
+  });
+});
+
+describe("group mail grant", () => {
+  const GMAIL_READONLY = "https://www.googleapis.com/auth/gmail.readonly";
+
+  it("is a private grant, not a resource anything can list, offer or bind", () => {
+    expect(isPrivateGrant(GROUP_MAIL_GRANT)).toBe(true);
+    expect(SUPPORTED_RESOURCES.map(resource => resource.urlPattern)).not.toContain(GROUP_MAIL_GRANT);
+    expect(messageFor(GROUP_MAIL_GRANT)).toBeTruthy();
+  });
+
+  it("asks for gmail.readonly only, which the Gmail Mailbox scopes also cover", () => {
+    expect(resourceUrlPatternsToOAuthScopes([GROUP_MAIL_GRANT])).toEqual([...IDENTITY_SCOPES, GMAIL_READONLY]);
+    expect(resourcesCoveredByScopes([GROUP_MAIL_GRANT], resourceUrlPatternsToOAuthScopes([GMAIL_RESOURCE.urlPattern])))
+      .toEqual([GROUP_MAIL_GRANT]);
+  });
+
+  it("implies no Gmail Mailbox grant", () => {
+    expect(resourcesCoveredByScopes([GMAIL_RESOURCE.urlPattern], [GMAIL_READONLY])).toEqual([]);
   });
 });
 
@@ -1077,16 +1155,27 @@ describe("Drive writes grant", () => {
       oauthScopes: resourceUrlPatternsToOAuthScopes(FILE_AND_WRITES),
     };
     let granted = grantedResourceUrlPatterns(grant);
-    expect(granted).toEqual(FILE_AND_WRITES);
-    expect(granted.filter(pattern => !isPrivateGrant(pattern)))
-      .toEqual([GOOGLE_DRIVE_FILE_RESOURCE.urlPattern]);
+    expect(granted).toEqual(expect.arrayContaining(FILE_AND_WRITES));
+    expect(grantedResources(grant)).toEqual([GOOGLE_DRIVE_FILE_RESOURCE.urlPattern]);
 
     let alone = {
       resourceUrlPatterns: [DRIVE_WRITES_GRANT],
       oauthScopes: [...IDENTITY_SCOPES, DRIVE],
     };
-    expect(grantedResourceUrlPatterns(alone)).toEqual([DRIVE_WRITES_GRANT]);
+    expect(grantedResourceUrlPatterns(alone)).toContain(DRIVE_WRITES_GRANT);
     expect(hasDriveResourceGrant(grantedResourceUrlPatterns(alone))).toBe(false);
+  });
+
+  // A Drive consent asks for this grant, not the creation grant, so creating in a folder must not
+  // ask again for the `drive.file` that full drive covers.
+  it("lets an account holding it create in a folder without recording the creation grant", () => {
+    let patterns = withDriveWrites([GOOGLE_DRIVE_FOLDER_RESOURCE.urlPattern]);
+    let grant = { resourceUrlPatterns: patterns, oauthScopes: resourceUrlPatternsToOAuthScopes(patterns) };
+    expect(recordedResourceUrlPatterns(grant)).not.toContain(CREATED_FILES_GRANT);
+    expect(grantedResourceUrlPatterns(grant)).toContain(CREATED_FILES_GRANT);
+
+    let declined = { ...grant, oauthScopes: resourceUrlPatternsToOAuthScopes(DRIVE_RESOURCES) };
+    expect(grantedResourceUrlPatterns(declined)).not.toContain(CREATED_FILES_GRANT);
   });
 
   it("is retracted when full drive is declined, but asked for again on reconnect", () => {
@@ -1094,7 +1183,8 @@ describe("Drive writes grant", () => {
       resourceUrlPatterns: FILE_AND_WRITES,
       oauthScopes: resourceUrlPatternsToOAuthScopes([GOOGLE_DRIVE_FILE_RESOURCE.urlPattern]),
     };
-    expect(grantedResourceUrlPatterns(declined)).toEqual([GOOGLE_DRIVE_FILE_RESOURCE.urlPattern]);
+    expect(grantedResourceUrlPatterns(declined)).not.toContain(DRIVE_WRITES_GRANT);
+    expect(grantedResources(declined)).toEqual([GOOGLE_DRIVE_FILE_RESOURCE.urlPattern]);
     expect(recordedResourceUrlPatterns(declined)).toContain(DRIVE_WRITES_GRANT);
   });
 
@@ -1114,11 +1204,11 @@ describe("Drive writes grant", () => {
       resourceUrlPatterns: DRIVE_RESOURCES,
       oauthScopes: resourceUrlPatternsToOAuthScopes(DRIVE_RESOURCES),
     };
-    expect(grantedResourceUrlPatterns(existing)).toEqual(DRIVE_RESOURCES);
+    expect(grantedResources(existing)).toEqual(DRIVE_RESOURCES);
   });
 
   // Only this grant requests `drive`, so only an account holding it exercises the rows that take
-  // `drive` to cover another scope. A grant the account never recorded does not start to count.
+  // `drive` to cover another scope. A resource the account never recorded does not start to count.
   it("makes a recorded Sheets, Office import or shared-drives grant count, and not a Docs or " +
      "Slides one", () => {
     let resourceUrlPatterns = [
@@ -1130,13 +1220,13 @@ describe("Drive writes grant", () => {
       resourceUrlPatterns, oauthScopes: [...IDENTITY_SCOPES, DRIVE],
     })).toEqual([
       GOOGLE_SHEETS_RESOURCE.urlPattern, OFFICE_IMPORT_GRANT, SHARED_DRIVES_GRANT,
-      DRIVE_WRITES_GRANT,
+      CREATED_FILES_GRANT, DRIVE_WRITES_GRANT,
     ]);
     expect(grantedResourceUrlPatterns({ resourceUrlPatterns, oauthScopes: IDENTITY_SCOPES }))
       .toEqual([]);
-    expect(grantedResourceUrlPatterns({
+    expect(grantedResources({
       resourceUrlPatterns: [DRIVE_WRITES_GRANT], oauthScopes: [...IDENTITY_SCOPES, DRIVE],
-    })).toEqual([DRIVE_WRITES_GRANT]);
+    })).toEqual([]);
   });
 });
 

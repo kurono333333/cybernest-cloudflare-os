@@ -42,6 +42,15 @@ const dayName = (day: string) => {
 // The answer to one load of the statistics, for the value of `loads` it answered.
 type StatsAnswer = { loads: number } & ({ stats: AdminAuditStats } | { failed: true })
 
+// The window's writes to workspaces. The router can serve this frontend beside a backend older
+// than admin writes, whose statistics count none: nothing is shown then, rather than a figure the
+// backend never gave.
+const Writes = ({ count }: { count: unknown }) => typeof count !== 'number' ? null : (
+  <span className="block mt-1">
+    {NUMBER.format(count)} {count === 1 ? 'write' : 'writes'}
+  </span>
+)
+
 const StatsCards = ({ stats, onFilterBy }: {
   stats: AdminAuditStats
   onFilterBy: (filter: AuditFilter) => void
@@ -52,6 +61,7 @@ const StatsCards = ({ stats, onFilterBy }: {
       <p className="text-sm text-kumo-subtle mb-4">
         <span className="text-2xl font-semibold text-kumo-default tabular-nums">{NUMBER.format(stats.totalEvents)}</span>
         {' '}{stats.totalEvents === 1 ? 'action' : 'actions'}, by UTC day
+        <Writes count={stats.writes} />
       </p>
       <Table>
         <Table.Header>
@@ -178,14 +188,18 @@ export const AdminAuditPanel = ({ admin, settings, onSettingsChanged, filter, on
   // change settles, unless focus has gone elsewhere since. The trigger, not the control focused
   // when the change began: a choice by keyboard is made from an option of the popup, which is gone
   // by then. Kumo's Select hands out no ref to its trigger, so it is found through this wrapper.
+  // The Select enables its trigger in a render of its own that follows this effect, so focus waits
+  // for that render: a browser doesn't focus a disabled button.
   const accessField = useRef<HTMLDivElement>(null)
   const refocusAccess = useRef(false)
   useEffect(() => {
     if (savingAccess || !refocusAccess.current) return
     refocusAccess.current = false
-    if (document.activeElement === document.body) {
-      accessField.current?.querySelector<HTMLElement>('[role="combobox"]')?.focus()
-    }
+    queueMicrotask(() => {
+      if (document.activeElement === document.body) {
+        accessField.current?.querySelector<HTMLElement>('[role="combobox"]')?.focus()
+      }
+    })
   }, [savingAccess])
 
   const reportFailure = (title: string, err: unknown) => {
@@ -236,8 +250,9 @@ export const AdminAuditPanel = ({ admin, settings, onSettingsChanged, filter, on
           <div className="min-w-0 flex-1">
             <h2 id={activityHeading} className="text-lg font-semibold text-kumo-strong">Admin activity</h2>
             <p className="text-sm text-kumo-subtle mt-0.5">
-              Every change an admin makes to the deployment&rsquo;s settings, and every admin call into a
-              workspace or a user&rsquo;s account, kept for {NUMBER.format(retention.effective)} days.
+              Every change an admin makes to the deployment&rsquo;s settings, every admin call into a
+              workspace or a user&rsquo;s account, and every admin write to a workspace, kept for{' '}
+              {NUMBER.format(retention.effective)} days.
             </p>
           </div>
           <Button

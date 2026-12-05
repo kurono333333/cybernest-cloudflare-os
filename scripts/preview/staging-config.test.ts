@@ -204,6 +204,31 @@ test("a reserved prefix shrinks the slug budget rather than overflowing it", () 
   assert.equal(slugifyPreviewName("feature/foo", { reserve: 9 }), "feature-foo");
 });
 
+test("the backend binds the configured account's Flagship app, and none without one", () => {
+  const packages = readDeployablePackages(PACKAGES_DIR);
+  const build = (flagshipAppId?: string) => buildPreviewConfigs({
+    previewName: PREVIEW_NAME,
+    packages,
+    accountId: ACCOUNT_ID,
+    workersDevHost: WORKERS_DEV_HOST,
+    flagshipAppId,
+  }).get("workshop-backend")!;
+
+  const bound = build("app-in-target-account");
+  const binding = [{ binding: "FLAGS", app_id: "app-in-target-account" }];
+  assert.deepEqual(bound.flagship, binding);
+  assert.deepEqual(bound.previews?.flagship, binding);
+
+  const unbound = build();
+  assert.equal(unbound.flagship, undefined);
+  assert.equal(unbound.previews && "flagship" in unbound.previews, false);
+
+  assert.equal(resolveTarget({ accountId: "abc", workersDevHost: "x.workers.dev",
+    flagshipAppId: "app" }).flagshipAppId, "app");
+  assert.equal(resolveTarget({ accountId: "abc", workersDevHost: "x.workers.dev",
+    flagshipAppId: "" }).flagshipAppId, undefined);
+});
+
 test("every deployable package gets a preview config, on the configured account", () => {
   const { packages, configs } = buildAll();
 
@@ -261,16 +286,24 @@ test("no config names a resource belonging to another deployment", () => {
   }
 });
 
-test("the backend preview keeps its runtime flag and receives the router's origin", () => {
+test("the backend is told the router's origin and that admin writes are on, and no more", () => {
   const { configs } = buildAll();
   const vars = previewsOf(configs, "workshop-backend").vars;
   assert.ok(vars, "the backend preview declares no vars");
 
-  // The router origin and existing non-secret Manager runtime flag are safe to write into a
-  // config Wrangler will print; its admins and Access pair are uploaded as secrets instead (below).
-  assert.deepEqual(Object.keys(vars), ["CYBERNEST_PRIVATE_MANAGER_RUNTIME", "PUBLIC_BASE_URL"]);
+  // These are the only values the backend needs that are safe to write into a config Wrangler
+  // will print; its admins and Access pair are uploaded as secrets instead (below).
+  assert.deepEqual(Object.keys(vars), ["CYBERNEST_PRIVATE_MANAGER_RUNTIME", "PUBLIC_BASE_URL", "ADMIN_WORKSPACE_WRITES"]);
   assert.equal(vars.CYBERNEST_PRIVATE_MANAGER_RUNTIME, "true");
   assert.equal(vars.PUBLIC_BASE_URL, BASE_URL);
+  assert.equal(vars.ADMIN_WORKSPACE_WRITES, "on");
+  // The baseline every preview branches from is deployed from the top-level vars: writes stay off
+  // there, so they end with the preview.
+  const baseline = configs.get("workshop-backend")!.vars;
+  assert.ok(baseline);
+  assert.deepEqual(Object.keys(baseline), ["CYBERNEST_PRIVATE_MANAGER_RUNTIME", "PUBLIC_BASE_URL"]);
+  assert.equal(baseline.CYBERNEST_PRIVATE_MANAGER_RUNTIME, "true");
+  assert.equal(baseline.ADMIN_WORKSPACE_WRITES, undefined);
   // Setting CF_ACCESS_AUD closes the password path on its own — login() and createAccount() both
   // throw once it is set — so this stays unset.
   assert.equal(vars.DISABLE_PASSWORD_AUTH, undefined);
@@ -311,16 +344,15 @@ test("the AI gateway is optional as a group, but not half-configured", () => {
 });
 
 test("a preview that cannot use the binding transport needs the gateway token", () => {
-  // Both mirror an AiGatewayConfig throw: opting out of the binding leaves only HTTPS, and the
-  // google SDK cannot take the binding's fetch. Each is a deploy failure rather than a chat one.
+  // Mirrors the AiGatewayConfig throw: opting out of the binding leaves HTTPS.
   assert.throws(
       () => resolveAiGateway({ gateway: "g", accountId: "a", useBinding: "false" }),
       /CF_AI_GATEWAY_API_TOKEN must be set when CF_AI_GATEWAY_USE_BINDING is false/);
-  assert.throws(
-      () => resolveAiGateway({ gateway: "g", accountId: "a", providers: "cloudflare,google" }),
-      /CF_AI_GATEWAY_API_TOKEN must be set when the google provider is enabled/);
-
-  // With the token, both are configurations rather than errors.
+  assert.deepEqual(
+      resolveAiGateway({ gateway: "g", accountId: "a", providers: "cloudflare,google" }),
+      { CF_AI_GATEWAY: "g", CF_AI_GATEWAY_ACCOUNT_ID: "a",
+        CF_AI_GATEWAY_PROVIDERS: "cloudflare,google" });
+  // With the token, opting out of the binding is valid.
   assert.deepEqual(
       resolveAiGateway({ gateway: "g", accountId: "a", apiToken: "t", useBinding: "false" }),
       { CF_AI_GATEWAY: "g", CF_AI_GATEWAY_ACCOUNT_ID: "a", CF_AI_GATEWAY_API_TOKEN: "t",
@@ -584,7 +616,7 @@ test("the target account has no default, in either direction", () => {
   // failing, and the two have to move together: BASE_URL comes from the host, the workers from
   // the account.
   assert.deepEqual(
-      resolveTarget({ accountId: "abc", workersDevHost: "x.workers.dev" }),
+      resolveTarget({ accountId: "abc", workersDevHost: "x.workers.dev", flagshipAppId: "" }),
       { accountId: "abc", workersDevHost: "x.workers.dev" });
   assert.throws(() => resolveTarget({ accountId: "", workersDevHost: "" }),
       /CLOUDFLARE_ACCOUNT_ID and PREVIEW_WORKERS_DEV_HOST/);

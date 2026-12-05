@@ -31,9 +31,6 @@ import type {
   HookInitiator, HookTargetMetadata, ObservationAuthorizer, ResourceDescription,
   ResourceConfiguratorFrame, SupportedResource, VendorDescription,
 } from "@gadgets/workshop-shared/gatekeeper";
-import type {
-  ChatGatewayRpcTarget, GadgetResponse, SubmitExternalMessageInput, SubmitExternalMessageResult,
-} from "@gadgets/workshop-shared/external-message-gateway";
 
 import type {ReplicableWorktree, WorktreeReplicator} from "@gadgets/workshop-shared/worktree-replica";
 
@@ -68,9 +65,22 @@ interface TestThing {
   watch(key: string, callback: ValueHook): Promise<void>;
   /** Binds a hook the integration test delivers through \`/control/queue-hook\`. */
   subscribe(name: string, callback: ValueHook): Promise<void>;
+  /**
+   * Takes a new Fetcher for the caller's fetch policy, installs it as code the gatekeeper hosts
+   * would use, and fetches \`url\` through it.
+   */
+  fetchUrl(url: string): Promise<FetchResult>;
+  /** Fetches \`url\` through the Fetcher installed last, as the hosted code would on its own. */
+  fetchInstalled(url: string): Promise<FetchResult>;
 }
 interface ValueHook {
   onValueRequested(value: number): Promise<void>;
+}
+/** A response, with its \`Cloudflare-OS-Fetch-Refused\` header if the policy refused the request. */
+interface FetchResult {
+  status: number;
+  body: string;
+  refused?: string;
 }
 `;
 
@@ -452,27 +462,6 @@ export class TestControl extends DurableObject<Cloudflare.Env> {
     return this.ctx.storage.kv.get<number>(`credential:${label}`) ?? null;
   }
 
-  recordGadgetResponse(messageKey: string, response: GadgetResponse): void {
-    const key = `gadget-responses:${messageKey}`;
-    this.ctx.storage.kv.put(key, [...this.getGadgetResponses(messageKey), response]);
-  }
-
-  getGadgetResponses(messageKey: string): GadgetResponse[] {
-    return this.ctx.storage.kv.get<GadgetResponse[]>(`gadget-responses:${messageKey}`) ?? [];
-  }
-
-  /**
-   * Submits from here rather than returning the target: relayed back through the fetch handler,
-   * the stub ctx.restore() mints arrives non-persistent, and the Workshop stores it.
-   */
-  async submitExternalMessage(input: Omit<SubmitExternalMessageInput, "chatGatewayRpcTarget">)
-      : Promise<SubmitExternalMessageResult> {
-    using chatGatewayRpcTarget =
-        await this.ctx.restore<RpcStub<ChatGatewayRpcTarget>>({ messageKey: input.messageKey });
-    return await this.env.WORKSHOP_EXTERNAL_MESSAGES.submitExternalMessage(
-        { ...input, chatGatewayRpcTarget });
-  }
-
   /**
    * Fetches the worktree's head, as `git clone` would, and keeps its replicator for runCommand().
    */
@@ -501,10 +490,6 @@ export class TestControl extends DurableObject<Cloudflare.Env> {
     const pack = await packBytes([blob, tree]);
     const result = await replicator.submit(queue, snapshot.tree, treeId, new Blob([pack]).stream());
     return result.tree === treeId ? `submitted ${path}` : `merged into ${result.tree}`;
-  }
-
-  [restore]({ messageKey }: { messageKey: string }): GadgetResponseRecorder {
-    return new GadgetResponseRecorder(this, messageKey);
   }
 }
 
@@ -542,18 +527,6 @@ async function packBytes(objects: {type: number; payload: Uint8Array}[]): Promis
   }
   const body = concat(parts);
   return concat([body, await sha1(body)]);
-}
-
-/** Records each delivery rather than the latest, since delivery is at-least-once. */
-@validateRpc()
-class GadgetResponseRecorder extends RpcTarget implements ChatGatewayRpcTarget {
-  constructor(private readonly owner: TestControl, private readonly messageKey: string) {
-    super();
-  }
-
-  async onGadgetResponse(response: GadgetResponse): Promise<void> {
-    this.owner.recordGadgetResponse(this.messageKey, response);
-  }
 }
 
 // ctx.exports is typed via the Cloudflare.GlobalProps declaration in env.d.ts, so loopback bindings
@@ -767,8 +740,12 @@ export interface TestSession {
    */
   readValue(restricted?: boolean, ownerInvitesOnly?: boolean, excludeObservers?: string[],
             subresources?: string[]): Promise<number>;
-  /** `incomplete` omits the `descriptionIsComplete` claim, as a summary-only gatekeeper would. */
-  writeValue(value: number, opts?: { autoApprovable?: boolean; incomplete?: boolean }): Promise<number>;
+  /**
+   * `incomplete` omits the `descriptionIsComplete` claim, as a summary-only gatekeeper would.
+   * `location` names the item the write changes, as a gatekeeper of several would.
+   */
+  writeValue(value: number, opts?: { autoApprovable?: boolean; incomplete?: boolean; location?: string })
+      : Promise<number>;
   writeValues(values: number[]): Promise<number[]>;
   /** Exercises worktree capability delegation through the real code-mode bridge. */
   mountWorktree(worktree: RpcStub<ReplicableWorktree>): Promise<string>;
@@ -779,6 +756,32 @@ export interface TestSession {
   subscribe(name: string, callback: RpcStub<ValueHook>): Promise<void>;
   /** Stores a persistent stub to this connection under `key`, for `/control/call-self-stub`. */
   keepSelfStub(key: string): Promise<void>;
+  /**
+   * Audits the call, takes a new Fetcher, installs it in this binding's storage in place of the
+   * last one, and fetches `url` through it, standing in for code the gatekeeper hosts.
+   */
+  fetchUrl(url: string): Promise<FetchResult>;
+  /**
+   * Fetches `url` through the Fetcher fetchUrl() installed last, taking no new one: the hosted
+   * code's own traffic between calls.
+   */
+  fetchInstalled(url: string): Promise<FetchResult>;
+}
+
+/** What a fetch through a `getFetcher()` Fetcher returned. */
+export type FetchResult = {
+  status: number;
+  body: string;
+  /** The `Cloudflare-OS-Fetch-Refused` header: why the fetch policy refused the request. */
+  refused?: string;
+};
+
+const INSTALLED_FETCHER = "installed-fetcher";
+
+async function fetchThrough(fetcher: Fetcher, url: string): Promise<FetchResult> {
+  const response = await fetcher.fetch(url);
+  const refused = response.headers.get("Cloudflare-OS-Fetch-Refused");
+  return { status: response.status, body: await response.text(), ...(refused ? { refused } : {}) };
 }
 
 /** The hook a gadget binds through `TestSession.watch()`. */
@@ -823,7 +826,8 @@ class TestSessionTarget extends RpcTarget implements TestSession {
   }
 
   async writeValue(
-      value: number, opts?: { autoApprovable?: boolean; incomplete?: boolean }): Promise<number> {
+      value: number, opts?: { autoApprovable?: boolean; incomplete?: boolean; location?: string })
+      : Promise<number> {
     const id = await this.state.stageAction(this.label, value);
     try {
       await this.approvalQueue.submitAction(id, {
@@ -831,6 +835,7 @@ class TestSessionTarget extends RpcTarget implements TestSession {
         description: `Set the deterministic integration-test value to **${value}**.`,
         // The number is the whole content of the write.
         ...(opts?.incomplete ? {} : { descriptionIsComplete: true }),
+        ...(opts?.location ? { location: { anchor: opts.location, label: `Item ${opts.location}` } } : {}),
         implementsRevert: false,
         awaitDecision: true,
         actionKind: SET_VALUE_ACTION_KIND,
@@ -874,6 +879,22 @@ class TestSessionTarget extends RpcTarget implements TestSession {
 
   async keepSelfStub(key: string): Promise<void> {
     await this.state.keepSelfStub(key, await this.ctx.restore<RpcStub<ConnectionProbe>>({}));
+  }
+
+  async fetchUrl(url: string): Promise<FetchResult> {
+    await this.approvalQueue.authorizeObservation({
+      title: "Ran the test gatekeeper's fetch",
+      description: `Fetched \`${url}\` through the caller's fetch policy.`,
+    });
+    const fetcher = await this.approvalQueue.getFetcher();
+    this.ctx.storage.kv.put(INSTALLED_FETCHER, fetcher);
+    return fetchThrough(fetcher, url);
+  }
+
+  async fetchInstalled(url: string): Promise<FetchResult> {
+    const fetcher = this.ctx.storage.kv.get<Fetcher>(INSTALLED_FETCHER);
+    if (!fetcher) throw new Error("No Fetcher is installed");
+    return fetchThrough(fetcher, url);
   }
 
   [Symbol.dispose](): void {
@@ -947,7 +968,17 @@ export class TestGatekeeper
       snippet: `The test resource ${name}.`,
       suggestedBindingName: "TEST_THING",
       tsType: "TestThing",
+      hasGadgetUi: true,
     };
+  }
+
+  async getGadgetUi(): Promise<{ path: string; code: string }[]> {
+    return [
+      { path: "client.js", code: `import { text } from "./ui/text.js";\n` +
+        `export default { main() { document.body.textContent = text; } };\n` },
+      { path: "ui/text.js", code: `export const text = "test UI";\n` },
+      { path: "unused.js", code: `export {};\n` },
+    ];
   }
 
   /** Admits each observer whose verifier reports none of `subresources` denied. */
@@ -1093,7 +1124,7 @@ function isNonEmptyString(value: unknown): value is string {
 }
 
 export default {
-  async fetch(req: Request, env: Cloudflare.Env, ctx: ExecutionContext): Promise<Response> {
+  async fetch(req: Request, _env: Cloudflare.Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(req.url);
 
     // The page a finished connect flow ends on, carrying the handoff ticket to the Workshop.
@@ -1277,29 +1308,6 @@ export default {
       return new Response(null, { status: 204 });
     }
 
-    // Submit an external chat message through the Workshop's ExternalMessageGateway entrypoint,
-    // the way a chat-integration worker would, so tests can drive receiveExternalMessage().
-    // Body: {"callerEmail", "gadgetKey", "chatKey", "messageKey", "gadgetTitle", "prompt"}
-    // -> SubmitExternalMessageResult
-    if (url.pathname === "/control/submit-external-message" && req.method === "POST") {
-      const fields =
-          ["callerEmail", "gadgetKey", "chatKey", "messageKey", "gadgetTitle", "prompt"] as const;
-      const input = {} as Record<(typeof fields)[number], string>;
-      for (const field of fields) {
-        const value = (body as Record<string, unknown>)[field];
-        if (!isNonEmptyString(value)) return badRequest(`\`${field}\` must be a non-empty string`);
-        input[field] = value;
-      }
-      return Response.json(await control(ctx.exports).submitExternalMessage(input));
-    }
-
-    // Body: {"messageKey": "..."} -> {"responses": GadgetResponse[]}
-    if (url.pathname === "/control/gadget-responses" && req.method === "POST") {
-      const { messageKey } = body as Record<string, unknown>;
-      if (!isNonEmptyString(messageKey)) return badRequest("`messageKey` must be a non-empty string");
-      return Response.json({ responses: await control(ctx.exports).getGadgetResponses(messageKey) });
-    }
-
     // Fire a hook through the initiator its controller's enable() stored, as an event about the
     // binding at `resourceUrl` whose reads depended on `subresources` (see TestControl.fireHook()).
     // Body: {"key": "...", "value": number, "resourceUrl"?: "...", "subresources"?: string[]}
@@ -1346,17 +1354,6 @@ export default {
       const { key } = body as Record<string, unknown>;
       if (!isNonEmptyString(key)) return badRequest("`key` must be a non-empty string");
       return Response.json(await control(ctx.exports).getHookState(key));
-    }
-
-    // Map an external gadgetKey to the Overseer id the gateway targets -- the DO named
-    // "<source>:<gadgetKey>", where "test" is the `source` prop on WORKSHOP_EXTERNAL_MESSAGES --
-    // so a test can open the same workspace over the web API, which addresses by DO id string.
-    // Body: {"gadgetKey": "..."} -> {"gadgetId": "..."}
-    if (url.pathname === "/control/external-gadget-id" && req.method === "POST") {
-      const { gadgetKey } = body as Record<string, unknown>;
-      if (!isNonEmptyString(gadgetKey)) return badRequest("`gadgetKey` must be a non-empty string");
-      return Response.json(
-          { gadgetId: env.WORKSHOP_OVERSEER.idFromName(`test:${gadgetKey}`).toString() });
     }
 
     // Make this Worker issue a subrequest, so a test can prove that Worker-originated fetches really

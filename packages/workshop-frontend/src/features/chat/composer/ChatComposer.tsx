@@ -2,6 +2,7 @@ import { getResourceTypeId } from "@gadgets/workshop-shared/gatekeeper";
 import {
   useState,
   useEffect,
+  useId,
   useRef,
   useMemo,
   useCallback,
@@ -14,10 +15,8 @@ import { Brain, DotsThree, File as FileIcon } from "@phosphor-icons/react";
 import { RpcStub } from "capnweb";
 import type {
   AiChatAuthorInfo,
-  CapsuleSpecifier,
-  ChatAttachmentHandle,
+  ChatMessageOptions,
   GatekeeperClient,
-  MessageFormatRef,
   OutputFormatOffer,
   Overseer,
   SlashCommandChoice,
@@ -50,6 +49,8 @@ import {
 } from "./attachments/useComposerAttachments";
 import { CapturedConsoleLogsPrompt } from "./CapturedConsoleLogsPrompt";
 import ComposerAddMenu from "./ComposerAddMenu";
+import { ComposerDictationButton } from "./ComposerDictationButton";
+import { ComposerDictationStrip } from "./ComposerDictationStrip";
 import { ComposerModelSelector, type SelectedModel } from "./ComposerModelSelector";
 import { useComposerDraft } from "./draft/useComposerDraft";
 import { buildComposerSubmission } from "./composerSubmission";
@@ -62,6 +63,9 @@ import {
 } from "./composerDocument";
 import { useComposerResources } from "./useComposerResources";
 import { useComposerEditorLayout } from "./useComposerEditorLayout";
+import { FocusChip } from "../../gadget-focus/FocusChip";
+import { messageFocusOf, type FocusOffer } from "../../gadget-focus/paneFocus";
+import { appendDictatedText, useComposerDictation } from "./useComposerDictation";
 import styles from "./ChatComposer.module.css";
 
 // A capsule's text begins with an em space, which reserves the box the mirror paints the vendor
@@ -82,6 +86,8 @@ export const ChatComposer = ({
   createCapsuleGatekeeper,
   getOverseer,
   onSend,
+  focusOffer,
+  onFocusOfferUsed,
   isAgentActive,
   models,
   selectedModel,
@@ -119,10 +125,18 @@ export const ChatComposer = ({
   onSend: (
     message: string | SlashCommandRequest,
     modelId: string | null,
-    capsules?: CapsuleSpecifier[],
-    attachments?: ChatAttachmentHandle[],
-    formats?: MessageFormatRef[],
+    options: ChatMessageOptions,
   ) => Promise<void> | void;
+  /**
+   * What the user is focused on, sent with the message unless they dismiss its chip. Offer only a
+   * focus the message's chat accepts. A slash command never carries it.
+   */
+  focusOffer?: FocusOffer;
+  /**
+   * A message was sent while `focusOffer` was this one, with its chip or without. Each offer goes
+   * with one message at most, so stop offering it: a follow-up on the same topic doesn't need it.
+   */
+  onFocusOfferUsed?: (offerId: number) => void;
   isAgentActive: boolean;
   models: AiChatAuthorInfo[];
   selectedModel: SelectedModel;
@@ -206,6 +220,11 @@ export const ChatComposer = ({
     }));
   };
   const [isSending, setIsSending] = useState(false);
+  // The focus offer the user dismissed for the message being written.
+  const [dismissedFocusOffer, setDismissedFocusOffer] = useState<number | null>(null);
+  const offeredFocus = focusOffer && focusOffer.offerId !== dismissedFocusOffer && !selectedSlashCommand
+    ? focusOffer
+    : undefined;
   // Set by Stop until the agent goes idle: a steer sent meanwhile would be refused.
   const [isStopping, setIsStopping] = useState(false);
   if (isStopping && !isAgentActive) setIsStopping(false);
@@ -371,6 +390,45 @@ export const ChatComposer = ({
   }, [activeUrl]);
 
   const isBlocked = !!blockedReason;
+  // Puts dictated words after the draft.
+  const addToDraft = (words: string) => {
+    if (!words) return;
+    recordDraftEdit();
+    setInputValue((draft) => appendDictatedText(draft, words));
+  };
+  // Back to the draft, with the caret at its end, for a user about to read or edit it.
+  const returnToDraft = () => requestAnimationFrame(() => {
+    const textarea = composerTextareaRef.current;
+    if (!textarea) return;
+    textarea.focus();
+    moveCaret(textarea.value.length);
+  });
+  const dictation = useComposerDictation({
+    disabled: isBlocked || isSending,
+    chatKey,
+    draftStorageKey,
+    seedNonce,
+    onFinish: (words) => {
+      addToDraft(words);
+      returnToDraft();
+    },
+    onReady: () => toasts.add({
+      title: "Voice typing is ready",
+      description: "Select the microphone to start.",
+      variant: "success",
+    }),
+    onError: (title) => toasts.add({ title, variant: "error" }),
+  });
+  const dictatedText = (dictation.words.final + dictation.words.interim).trim();
+  const showDictation = dictation.status === "listening" || dictation.status === "finishing" ||
+    dictatedText !== "";
+  const dictatedTextId = useId();
+  // Adds the words dictation shows now, and returns the document that holds them, since
+  // inputValueRef and the token refs catch up only on the next render.
+  const addDictation = () => {
+    addToDraft(dictation.take());
+    return getDocumentSnapshot().document;
+  };
 
   // A disabled textarea stops firing mouse events, so drop the hover state the token hit-testing
   // below leaves behind; otherwise the cursor outlives `disabled:cursor-not-allowed`.
@@ -490,6 +548,8 @@ export const ChatComposer = ({
 
   const handleSend = async () => {
     if (sendInFlightRef.current || isSending || isBlocked) return;
+    // Send includes the words dictation shows, as part of the draft, so a failed send keeps them.
+    const draft = addDictation();
     setSendHiccup(null);
     const attachmentsSnapshot = pendingAttachments;
     const readyAttachments = attachmentsSnapshot
@@ -498,7 +558,7 @@ export const ChatComposer = ({
     const hasUploadingAttachment = attachmentsSnapshot.some((attachment) => attachment.uploadState === "uploading");
     const hasFailedAttachment = attachmentsSnapshot.some((attachment) => attachment.uploadState === "error");
 
-    if (!inputValue.trim() && !selectedSlashCommand && readyAttachments.length === 0) return;
+    if (!draft.text.trim() && !draft.command && readyAttachments.length === 0) return;
     if (hasUploadingAttachment) {
       toasts.add({ title: "Please wait for attachment uploads to finish", variant: "error" });
       return;
@@ -517,7 +577,7 @@ export const ChatComposer = ({
     const draftSend = beginDraftSend();
     try {
       const submissionResult = buildComposerSubmission({
-        document: composerDocument,
+        document: draft,
         hasAttachments: readyAttachments.length > 0,
       });
       if (!submissionResult.ok) {
@@ -527,11 +587,16 @@ export const ChatComposer = ({
       const { message, capsules: capsuleSpecifiers, formats: formatRefs } =
         submissionResult.submission;
 
-      await onSend(message, selectedModel?.id ?? null,
-          capsuleSpecifiers,
-          readyAttachments.length ? readyAttachments : undefined,
-          formatRefs);
+      await onSend(message, selectedModel?.id ?? null, {
+        capsules: capsuleSpecifiers,
+        attachments: readyAttachments.length ? readyAttachments : undefined,
+        formats: formatRefs,
+        focus: offeredFocus && typeof message === "string" ? messageFocusOf(offeredFocus.focus) : undefined,
+      });
       clearSentAttachments(attachmentsSnapshot);
+      // The offer was this message's, sent or dismissed; one that arrived meanwhile still stands.
+      // A slash command never carries the focus (its chip is hidden), so it leaves the offer be.
+      if (focusOffer && typeof message === "string") onFocusOfferUsed?.(focusOffer.offerId);
       if (!completeDraftSend(draftSend)) return;
       replaceComposerDocument({ text: "", capsules: [], formats: [], command: null });
     } finally {
@@ -700,12 +765,13 @@ export const ChatComposer = ({
   const hasUnreadyAttachment = pendingAttachments.some(
     (attachment) => attachment.uploadState !== "ready",
   );
+  const messageText = appendDictatedText(inputValue, dictatedText);
   const canSend = !isSending && !isAgentActive && !isBlocked &&
-    (inputValue.trim().length > 0 || selectedSlashCommand !== null || hasReadyAttachment) &&
+    (messageText.trim().length > 0 || selectedSlashCommand !== null || hasReadyAttachment) &&
     !hasUnreadyAttachment && !isCreatingResource;
   // While the agent works, a plain message steers it (see ChatInterface's handleSend).
   const canSteer = isAgentActive && !isSending && !isStopping && !isBlocked &&
-    inputValue.trim().length > 0 && selectedSlashCommand === null && capsules.length === 0 &&
+    messageText.trim().length > 0 && selectedSlashCommand === null && capsules.length === 0 &&
     formatTokens.length === 0 && pendingAttachments.length === 0 && !isCreatingResource;
   return (
     // isolation: isolate contains z-indexes used inside the composer (the
@@ -767,6 +833,19 @@ export const ChatComposer = ({
           disabled={isSending}
           onRemove={removeAttachment}
         />
+        {offeredFocus && (
+          <div className="flex px-3 pt-2.5">
+            <FocusChip
+              focus={offeredFocus.focus}
+              disabled={isSending}
+              onDismiss={() => {
+                setDismissedFocusOffer(offeredFocus.offerId);
+                // The button goes away with the chip, so keyboard focus moves on to the message.
+                composerTextareaRef.current?.focus();
+              }}
+            />
+          </div>
+        )}
         {/* Textarea */}
         <div className="relative px-4 pb-2.5 pt-3">
           {slashCommandPicker.popup}
@@ -805,6 +884,7 @@ export const ChatComposer = ({
               aria-expanded={slashCommandPicker.open}
               aria-controls={slashCommandPicker.open ? slashCommandPicker.listboxId : undefined}
               aria-activedescendant={slashCommandPicker.activeDescendant}
+              aria-describedby={showDictation ? dictatedTextId : undefined}
               onChange={(e) => {
                 handleInputChange(e.target.value, e.target.selectionStart ?? 0);
                 syncPickerCaret(e.target.selectionStart ?? 0);
@@ -872,6 +952,11 @@ export const ChatComposer = ({
                 if (slashCommandPicker.open && e.key === "Escape") {
                   e.preventDefault();
                   slashCommandPicker.dismiss();
+                  return;
+                }
+                if (showDictation && e.key === "Escape") {
+                  e.preventDefault();
+                  dictation.discard();
                   return;
                 }
                 if (slashCommandPicker.open && e.key === "Enter" && !e.shiftKey) {
@@ -952,10 +1037,27 @@ export const ChatComposer = ({
             />
           </div>
         </div>
+        {/* Below the draft, where its words will go when they are added. */}
+        {showDictation && (
+          <ComposerDictationStrip
+            textId={dictatedTextId}
+            words={dictation.words}
+            disabled={isBlocked || isSending}
+            onAdd={() => {
+              addDictation();
+              returnToDraft();
+            }}
+            onDiscard={() => {
+              dictation.discard();
+              // The strip, and the button that had focus, are gone.
+              composerTextareaRef.current?.focus();
+            }}
+          />
+        )}
 
-        {/* Footer row: connection/options left, model + send right */}
+        {/* Footer row: add, voice typing, and options left; model and send right */}
         <div className="flex items-center justify-between gap-1.5 px-3 pb-1.5">
-          <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+          <div className="flex shrink-0 items-center gap-1.5">
             <ComposerAddMenu
               anchorRef={promptCardRef}
               catalogVersion={catalogVersion}
@@ -968,6 +1070,21 @@ export const ChatComposer = ({
               onAddConnection={handleAttachOpen}
               onSelectSkill={selectSkillFromAddMenu}
             />
+            {dictation.supported && (
+              <ComposerDictationButton
+                status={dictation.status}
+                disabled={isBlocked || isSending}
+                onToggle={() => {
+                  if (dictation.status === "listening") dictation.finish();
+                  else if (dictation.status === "finishing") {
+                    addDictation();
+                    returnToDraft();
+                  } else if (dictation.status === "idle") void dictation.start();
+                  else dictation.pause();
+                }}
+                onCancel={dictation.discard}
+              />
+            )}
             {(canChooseFormat || onToggleThinkingTraces) && <DropdownMenu>
               <DropdownMenu.Trigger
                 render={

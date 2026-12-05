@@ -32,6 +32,13 @@ export type AdminConfig = {
    */
   userSearchEnabled: boolean;
   /**
+   * Whether gadgets may be shared to view only, as static snapshots (default true; see
+   * Overseer.getGadgetSnapshot). A view grant shows its holder what the gadget stored without
+   * verifying them as an observer. While false, no one may make a view grant or open or refresh a
+   * snapshot; the view grants already made are kept, and open again once it is true.
+   */
+  snapshotSharingEnabled: boolean;
+  /**
    * Site name shown next to the top-bar logo, or "" to use DEFAULT_SITE_NAME. Resolve it for
    * display with `resolveSiteName()`.
    */
@@ -60,9 +67,11 @@ export type AdminConfig = {
   ambientGatekeeperModes: Record<string, AmbientGatekeeperMode>;
   /**
    * The hosts `webFetch` may reach without asking in a workspace that has observed restricted data
-   * (see Overseer.authorizeWebFetch), as lowercase ASCII host names. A host
+   * (see OverseerImpl.authorizeFetch), as lowercase ASCII host names. A host
    * belongs here only if everyone who can see requests to it is cleared for that data: its logs,
-   * analytics and caches, and anything it fetches on a request's behalf.
+   * analytics and caches, and anything it fetches on a request's behalf. Code a gatekeeper hosts
+   * reaches these hosts without asking the workspace, which does not record those requests
+   * (see ApprovalQueue.getFetcher()).
    */
   restrictedWebFetchHosts: string[];
   /**
@@ -184,6 +193,7 @@ export type FormatCuration = {
 export const DEFAULT_ADMIN_CONFIG: AdminConfig = {
   signupsEnabled: true,
   userSearchEnabled: false,
+  snapshotSharingEnabled: true,
   siteName: "",
   siteLogoConfigured: false,
   instanceInstructions: "",

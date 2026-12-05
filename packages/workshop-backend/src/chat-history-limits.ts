@@ -74,7 +74,9 @@ export async function buildBoundedChatHistoryPage(
     : {messages: storedMessages, compacted};
   assertChatHistoryTextBudget(storedPage);
 
-  const messages = await Promise.all(storedMessages.map(record => hydrate(record)));
+  // Give the newest attachments the inline byte budget while returning chronological messages.
+  const newestFirst = await Promise.all(storedMessages.toReversed().map(record => hydrate(record)));
+  const messages = newestFirst.toReversed();
   const page: AiChatHistoryPage = compacted === undefined
     ? {messages}
     : {messages, compacted};

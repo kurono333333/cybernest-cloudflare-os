@@ -15,11 +15,10 @@ import {
   type Overseer,
   type PublicApi,
 } from "@gadgets/workshop-shared/api";
-import type { ChatGatewayRpcTarget } from "@gadgets/workshop-shared/external-message-gateway";
 import { describe, expect, inject, it, vi } from "vitest";
 import { bindWorkNoteSources, type WorkNotePart, type WorkWikiRead } from "../src/work-note.js";
 import { SITE_LOGO_PATH } from "../src/site-logo.js";
-import server from "../src/server";
+import server, * as workshop from "../src/server";
 import type { CompactionCheckpoint } from "../src/agent";
 import { getServerConfig } from "../src/deployment-config.js";
 import type { UserDirectoryDurableObject } from "../src/user-directory";
@@ -138,15 +137,7 @@ type LegacySharingFixture = {
   isCollaborator(profileId: string): boolean;
 };
 
-type WorkspaceStorageFixture = {
-  impl: {
-    storage: {
-      ownerId: {get(): string | undefined};
-      chatMeta: {list(): Iterable<unknown>};
-      externalChats: {list(): Iterable<unknown>};
-    };
-  };
-};
+
 
 type ChatHistoryStorageFixture = {
   impl: {
@@ -903,6 +894,10 @@ describe("Cybernest Manager runtime", () => {
       const current=await workspace.getChatHistory(chat);
       expect(current.compacted).toBeUndefined();
       expect(current.messages.map(m=>m.sequence)).toEqual([1,2,3,5]);
+      const page = await workspace.getChatHistory(chat, undefined, 2);
+      expect(page.messages.map(message => message.sequence)).toEqual([5]);
+      const earlier = await workspace.getChatHistory(chat, page.nextBeforeSequence, 3);
+      expect(earlier.messages.map(message => message.sequence)).toEqual([1, 2, 3]);
       expect(await workspace.getChatMessage(chat,4)).toBeUndefined();
 
       const image=Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/gX8AAAAASUVORK5CYII="),c=>c.charCodeAt(0));
@@ -1443,8 +1438,14 @@ describe("Cybernest Manager runtime", () => {
         await expect(ownerOverseer.addCollaborator(otherId, "workspace")).rejects.toThrow(
           "This Manager runtime is private and cannot be shared.",
         );
-        await expect(ownerOverseer.createShareLink({gadgetId: 1})).rejects.toThrow(
+        await expect(ownerOverseer.createShareLink({gadgetId: 1, mode: "view"})).rejects.toThrow(
           "This Manager runtime is private and cannot be shared.",
+        );
+        await expect(ownerOverseer.changeDefaultShareLink("missing-link", "workspace", [])).rejects.toThrow(
+          "This Manager runtime is private and cannot be shared.",
+        );
+        await expect(ownerOverseer.removeCollaborator(otherId, [], 1, true)).rejects.toThrow(
+          "A private Manager runtime cannot keep shared users.",
         );
         await expect(ownerOverseer.newShareLinkKey("missing-link")).rejects.toThrow(
           "This Manager runtime is private and cannot be shared.",
@@ -1559,87 +1560,13 @@ describe("Cybernest Manager runtime", () => {
       exports.OverseerDurableObject.idFromString(workspaceId!),
     );
 
-    const externalGateway = (
-      exports as unknown as {
-      ExternalMessageGateway: (input: { props: { source: string } }) => {
-        submitExternalMessage(input: {
-          callerEmail: string;
-          gadgetKey: string;
-          chatKey: string;
-          messageKey: string;
-          gadgetTitle: string;
-          prompt: string;
-          chatGatewayRpcTarget: NativeRpcStub<ChatGatewayRpcTarget>;
-        }): Promise<{ accepted: boolean; message?: string }>;
-      };
-      }
-    ).ExternalMessageGateway({ props: { source: "private-test" } });
-    const responseTarget = new NativeRpcStub<ChatGatewayRpcTarget>({
-      onGadgetResponse: async () => {},
-    });
-    const externalEmail = "external@example.test";
-    const externalWorkspace = exports.OverseerDurableObject.getByName(
-      "private-test:external-gadget",
-    );
-    const existingStateBefore = await runInDurableObject(overseerStub, async (instance) => {
-      const storage = (instance as unknown as WorkspaceStorageFixture).impl.storage;
-      return {
-        chats: [...storage.chatMeta.list()].length,
-        externalChats: [...storage.externalChats.list()].length,
-      };
-    });
-    try {
-      await expect(
-        externalGateway.submitExternalMessage({
-        callerEmail: externalEmail,
-        gadgetKey: "external-gadget",
-        chatKey: "external-chat",
-        messageKey: "external-message",
-        gadgetTitle: "External",
-        prompt: "hello",
-        chatGatewayRpcTarget: responseTarget,
-        }),
-      ).resolves.toMatchObject({ accepted: false });
-
-      await expect(
-        overseerStub.receiveExternalMessage({
-        callerEmail: externalEmail,
-        externalChatKey: "private-test:existing-chat",
-        idempotencyKey: "private-test:existing-message",
-        prompt: "hello existing workspace",
-        chatGatewayRpcTarget: responseTarget,
-        title: "External",
-        }),
-      ).resolves.toMatchObject({ accepted: false });
-
-      await expect(
-        exports.UserDurableObject.get(
-          exports.UserDurableObject.idFromName(externalEmail),
-        ).whoamiIfExists(),
-      ).resolves.toBeNull();
-
-      await expect(
-        runInDurableObject(externalWorkspace, async (instance) => {
-        const storage = (instance as unknown as WorkspaceStorageFixture).impl.storage;
-        return {
-          ownerId: storage.ownerId.get(),
-          chats: [...storage.chatMeta.list()].length,
-          externalChats: [...storage.externalChats.list()].length,
-        };
-        }),
-      ).resolves.toEqual({ ownerId: undefined, chats: 0, externalChats: 0 });
-
-      await expect(
-        runInDurableObject(overseerStub, async (instance) => {
-        const storage = (instance as unknown as WorkspaceStorageFixture).impl.storage;
-        return {
-          chats: [...storage.chatMeta.list()].length,
-          externalChats: [...storage.externalChats.list()].length,
-        };
-        }),
-      ).resolves.toEqual(existingStateBefore);
-    } finally {
-      responseTarget[Symbol.dispose]();
-    }
+    // The official OS retired the gateway entirely. Neither a Worker export nor a workspace
+    // Durable Object can receive these messages, including after restarting a private workspace.
+    expect(Object.hasOwn(workshop, "ExternalMessageGateway")).toBe(false);
+    await expect(runInDurableObject(overseerStub, async (instance) =>
+      "receiveExternalMessage" in instance,
+    )).resolves.toBe(false);
+    await expect(exports.UserDurableObject.getByName("external@example.test").whoamiIfExists())
+      .resolves.toBeNull();
   });
 });
