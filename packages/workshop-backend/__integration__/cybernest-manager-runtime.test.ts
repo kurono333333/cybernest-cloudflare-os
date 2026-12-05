@@ -1120,7 +1120,7 @@ describe("Cybernest Manager runtime", () => {
     const manager = managerId();
     await ensure(manager);
     const session = await connectProductNative(manager);
-    const workspace = await session.api.newGadget();
+    const workspace = await session.api.newWorkspace();
     try {
       const id = (await workspace.getMetadata()).id;
       const ws = exports.OverseerDurableObject.get(exports.OverseerDurableObject.idFromString(id));
@@ -1159,7 +1159,7 @@ describe("Cybernest Manager runtime", () => {
     const id = managerId();
     await ensure(id);
     const session = await connectProductNative(id);
-    const workspace = await session.api.newGadget();
+    const workspace = await session.api.newWorkspace();
     const wid = (await workspace.getMetadata()).id;
     const chat = 44;
     const ws = exports.OverseerDurableObject.get(exports.OverseerDurableObject.idFromString(wid));
@@ -1269,7 +1269,7 @@ describe("Cybernest Manager runtime", () => {
     const manager = managerId();
     await ensure(manager);
     const session = await connectProductNative(manager);
-    const workspace = await session.api.newGadget();
+    const workspace = await session.api.newWorkspace();
     const changes: unknown[] = [];
     class Listener extends RpcTarget {
       async notify() {}
@@ -1310,7 +1310,7 @@ describe("Cybernest Manager runtime", () => {
     const manager = managerId();
     await ensure(manager);
     const session = await connectProductNative(manager);
-    const workspace = await session.api.newGadget();
+    const workspace = await session.api.newWorkspace();
     try {
       const id = (await workspace.getMetadata()).id;
       const ws = exports.OverseerDurableObject.get(exports.OverseerDurableObject.idFromString(id));
@@ -1343,7 +1343,7 @@ describe("Cybernest Manager runtime", () => {
     const id = managerId();
     await ensure(id);
     const session = await connectProductNative(id);
-    const workspace = await session.api.newGadget();
+    const workspace = await session.api.newWorkspace();
     const wid = (await workspace.getMetadata()).id;
     const chat = 45;
     try {
