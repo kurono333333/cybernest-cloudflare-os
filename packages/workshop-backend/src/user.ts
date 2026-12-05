@@ -1,5 +1,5 @@
 import { RpcStub } from "capnweb";
-import { GadgetMetadataWithTimestamps, AiChatAuthorInfo, AiModelConfig, RedactedAiModelConfig, ModelKind, modelKind, CollaboratorRole, ConnectedAccountsSubscriber, ConnectedAccountsFilter, GatekeeperVendorFilter, GadgetMetadata, BlueprintMetadata, BlueprintLibrarySummary, BlueprintSource, BlueprintUserSummary, BLUEPRINT_SCREENSHOT_R2_PREFIX, GatekeeperVendorInfo, OutputSummary, ListOutputsResult, AUTH_ERROR_CODES, createAuthError, ConnectFlowStart, validateCommitEmail, NotificationSubscriber, NotificationMute, UserNotification, type DeviceSessionHandoffStart } from '@gadgets/workshop-shared/api';
+import { workNoteSettlement, type WorkNoteSettlement, type WorkNoteWithdrawalIntent, type WorkNoteWithdrawalStatus, type WorkNoteNotice, type WorkNoteResultLocation, type WorkNoteResultCursor, type WorkNoteResultPage, type DefaultWorkspaceState, GadgetMetadataWithTimestamps, AiChatAuthorInfo, AiModelConfig, RedactedAiModelConfig, ModelKind, modelKind, CollaboratorRole, ConnectedAccountsSubscriber, ConnectedAccountsFilter, GatekeeperVendorFilter, GadgetMetadata, BlueprintMetadata, BlueprintLibrarySummary, BlueprintSource, BlueprintUserSummary, BLUEPRINT_SCREENSHOT_R2_PREFIX, GatekeeperVendorInfo, OutputSummary, ListOutputsResult, AUTH_ERROR_CODES, createAuthError, ConnectFlowStart, validateCommitEmail, NotificationSubscriber, NotificationMute, UserNotification, type DeviceSessionHandoffStart } from '@gadgets/workshop-shared/api';
 import { ActionDescription, Gatekeeper, GatekeeperUser, GatekeeperUserVerifier, GatekeeperVendor, AccountDescription, VendorDescription, GatekeeperConnectCallback, ConnectHandoff, SupportedResource, ResourceConfiguratorFrame, AppUiContext, GatekeeperUiFrame, GatekeeperUserSelection, GatekeeperUserSelectionExchange, RedeemedGatekeeperUserSelection } from "@gadgets/workshop-shared/gatekeeper";
 import { shouldAutoProvisionAccount, ambientGatekeeperMode } from "./provisioning-policy.js";
 import { CloudflareGatekeeperUser } from "@gadgets/workshop-shared/cloudflare-gatekeeper";
@@ -11,6 +11,7 @@ import {
   type PendingHandoffRecord, type UserAiModelRecord, type UserStorage, type WorkspaceOutputEntry,
 } from "./storage-schema/user-storage.js";
 import { recordAnalytics } from "./analytics";
+import { savedWorkNoteStatus, WORK_NOTE_RESULT_PAGE_SIZE } from "./work-note.js";
 import { createWorkshopLogger } from "./observability";
 import { getGatewayModels, type GatewayModels } from "./ai-gateway.js";
 import { utcDayKey, nextUtcMidnightIso, DailyQuotaResult } from "./ai-gateway-billing/limits/config.js";
@@ -101,6 +102,8 @@ type ManagerKnowledgeAccountCreator = {
 };
 
 type ManagerKnowledgeAccountStub = {
+  resumeOwnerWorkNote(managerId: string, draft: unknown): Promise<unknown>;
+  readOwnerWorkNoteStatus(managerId: string, operation: string): Promise<unknown>;
   checkOwnerWorkWiki(managerId:string,use:import("./work-note.js").WorkWikiUse):Promise<boolean>;
   commitOwnerWithdrawal(managerId:string,draft:unknown,confirmed:boolean):Promise<unknown>;
   openOwnerWorkNote(managerId:string,note:string,version:string):Promise<unknown>;
@@ -128,7 +131,7 @@ type ManagerKnowledgeBronzeWriter = {
 type ManagerKnowledgeSourceReader = {
   assertBoundTo(managerId: string): string | Promise<string>;
   freezeWorkNote(workspace: string, chat: number, proposal: unknown): Promise<unknown>;
-  acknowledgeWorkNote(workspace: string, chat: number, operation: string, receipt: {note: string; version: string; generation: number}): Promise<void>;
+  acknowledgeWorkNote(workspace: string, chat: number, operation: string, receipt: WorkNoteSettlement): Promise<void>;
 };
 
 type ManagerKnowledgeAccountSlot = {
@@ -646,7 +649,8 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
       this.#notificationSubscribers.delete(token);
       existing[Symbol.dispose]();
     };
-    subscriber.onRpcBroken(unsubscribe);
+    // Native Workers RPC releases the subscription lease on disconnect.
+    if (subscriber instanceof RpcStub) subscriber.onRpcBroken(unsubscribe);
     return new RpcStub<{}>({ [Symbol.dispose]: unsubscribe });
   }
 
@@ -1050,14 +1054,122 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
       throw new Error("Manager Knowledge dependency_unavailable: Bronze role install incomplete.");
   }
 
+  async #workNoteAccount(manager: string): Promise<ManagerKnowledgeAccountStub> {
+    const slot = (await this.#readManagerKnowledgeAccountSlots(manager))[0];
+    if (slot?.kind !== "bound") throw new Error("Manager Knowledge dependency_unavailable.");
+    return slot.record.account as unknown as ManagerKnowledgeAccountStub;
+  }
+
+  #nextWorkNoteWorkspace(start?: string) {
+    // The native primary key is the workspace ID. An inclusive cursor also survives deletion.
+    const rows = [...this.storage.gadgets.list({start, limit: WORK_NOTE_RESULT_PAGE_SIZE + 1})];
+    const [current, following] = rows.slice(0, WORK_NOTE_RESULT_PAGE_SIZE)
+        .filter(row => row.owner === undefined && isFullyCreated(row));
+    const nextId = following?.id ?? rows[WORK_NOTE_RESULT_PAGE_SIZE]?.id;
+    return {workspace: current?.id, next: nextId ? {workspace: nextId} : null};
+  }
+
+  async readWorkNoteResults(cursor: WorkNoteResultCursor | null): Promise<WorkNoteResultPage> {
+    const manager = this.storage.profile.get().id;
+    this.#requireManagerKnowledgePreflight(manager);
+    const {workspace, next: nextWorkspace} = cursor?.target
+      ? {workspace: cursor.workspace, next: null}
+      : this.#nextWorkNoteWorkspace(cursor?.workspace);
+    if (!workspace) return {items: [], next: nextWorkspace};
+
+    if (cursor?.target) {
+      const record = this.storage.gadgets.get(workspace);
+      if (!record || record.owner !== undefined || !isFullyCreated(record)) return {items: [], next: null};
+    }
+    const owner = this.ctx.id.toString();
+    const ws = this.#workNoteWorkspace(manager, workspace, cursor?.target?.chat ?? 0);
+    const after = workspace === cursor?.workspace ? cursor.after : undefined;
+    const page = await ws.listOwnerWorkNoteResults(owner, after, cursor?.target);
+    let account: Promise<ManagerKnowledgeAccountStub> | undefined;
+    const items: WorkNoteNotice[] = [];
+    for (const entry of page.items) {
+      const {chat, operation, note, version, mode} = entry;
+      if (!note || !version) throw new Error("Manager Knowledge integrity_failure.");
+      const location = {workspace, chat, operation};
+      if (entry.failure || entry.saved) {
+        items.push({...location, status: entry.failure ?? savedWorkNoteStatus(mode)});
+        continue;
+      }
+      let raw: unknown;
+      try {
+        account ??= this.#workNoteAccount(manager);
+        raw = await (await account).readOwnerWorkNoteStatus(manager, operation);
+      } catch { /* Other results can still be reported if this lookup is unavailable. */ }
+      if (!isRecord(raw) || raw.ok !== true || !isRecord(raw.value)) {
+        items.push({...location, status: "unavailable"});
+        continue;
+      }
+      const value = raw.value;
+      if (value.status !== "not_found" && (value.note !== note || value.version !== version)) {
+        throw new Error("Manager Knowledge integrity_failure.");
+      }
+      switch (value.status) {
+        case "saved":
+          if (typeof value.generation !== "number") throw new Error("Manager Knowledge integrity_failure.");
+          await ws.acknowledgeOwnerWorkNote(owner, chat, operation, {note, version, generation: value.generation});
+          items.push({...location, status: savedWorkNoteStatus(mode)});
+          break;
+        case "conflict":
+        case "integrity_error":
+          await ws.settleOwnerWorkNoteFailure(owner, chat, operation, note, version, value.status);
+          items.push({...location, status: value.status});
+          break;
+        case "not_found":
+        case "pending":
+          if (mode === "withdraw") {
+            if (!entry.withdrawalBase) throw new Error("Manager Knowledge integrity_failure.");
+            items.push({...location, status: value.status === "pending" ? "withdrawal_pending" : "awaiting_confirmation",
+              confirmation: {note, version: entry.withdrawalBase}});
+          } else {
+            items.push({...location, status: "pending"});
+          }
+          break;
+        default:
+          throw new Error("Manager Knowledge integrity_failure.");
+      }
+    }
+
+    this.#workNoteWorkspace(manager, workspace, 0);
+    const workspaceTitle = this.storage.gadgets.get(workspace)?.title;
+    return {items: items.map(item => ({...item, workspaceTitle})), next: page.next ? {workspace, after: page.next} : nextWorkspace};
+  }
+
+  async resumeWorkNoteDelivery(notice: WorkNoteNotice): Promise<void> {
+    const manager = this.storage.profile.get().id;
+    const ws = this.#workNoteWorkspace(manager, notice.workspace, notice.chat);
+    const draft = await ws.ownerWorkNoteForDelivery(this.ctx.id.toString(), notice.chat, notice.operation);
+    if (draft === null) return;
+    const account = await this.#workNoteAccount(manager);
+    this.#workNoteWorkspace(manager, notice.workspace, notice.chat);
+    const frozen = JSON.parse(draft);
+    const result = await account.resumeOwnerWorkNote(manager, frozen);
+    const settlement = workNoteSettlement(result, frozen);
+    if (settlement) {
+      await this.acknowledgeManagerWorkNote(manager, notice.workspace, notice.chat, notice.operation, settlement);
+    } else if (!isRecord(result) || result.ok !== true || !isRecord(result.value) || result.value.status !== "pending") {
+      throw new Error("Manager Knowledge delivery_unconfirmed.");
+    }
+  }
+
+  async dismissWorkNoteResult(notice: WorkNoteNotice): Promise<void> {
+    const manager = this.storage.profile.get().id;
+    const ws = this.#workNoteWorkspace(manager, notice.workspace, notice.chat);
+    await ws.dismissOwnerWorkNoteResult(this.ctx.id.toString(), notice);
+    this.#workNoteResultsChanged({workspace: notice.workspace, chat: notice.chat, operation: notice.operation});
+  }
+
   async readOwnWorkNote(note:string,version:string):Promise<{note:string;version:string;markdown:string;generation:number;experiences?:{ref:string;start:number}[]}|null> {
     const profile=this.storage.profile.get();
     if (!profile || profile.type!=="user" || !CYBERNEST_MANAGER_UUID.test(profile.id)) throw new Error("Manager Knowledge permission_denied.");
     const id=profile.id;
     this.#requireManagerKnowledgePreflight(id);
-    const account=(await this.#readManagerKnowledgeAccountSlots(id))[0];
-    if (account?.kind!=="bound") throw new Error("Manager Knowledge dependency_unavailable.");
-    const raw=await (account.record.account as unknown as ManagerKnowledgeAccountStub).openOwnerWorkNote(id,note,version);
+    const account = await this.#workNoteAccount(id);
+    const raw = await account.openOwnerWorkNote(id, note, version);
     if (!isRecord(raw)) throw new Error("Manager Knowledge integrity_failure.");
     if (raw.ok===false && (raw.code==="not_found" || raw.code==="permission_denied")) return null;
     if (raw.ok!==true || !isRecord(raw.value) || raw.value.note!==note || raw.value.version!==version || typeof raw.value.markdown!=="string" ||
@@ -1069,39 +1181,39 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     return {note,version,markdown:raw.value.markdown,generation:raw.value.generation,...(Array.isArray(positions)?{experiences:positions as {ref:string;start:number}[]}:{})};
   }
 
-  async workNoteWithdrawal(input:import("@gadgets/workshop-shared/api").WorkNoteWithdrawalIntent,confirm:boolean):Promise<"ready"|"pending"|"withdrawn"|"conflict"> {
-    const profile=this.storage.profile.get();
-    if (!profile || profile.type!=="user" || !CYBERNEST_MANAGER_UUID.test(profile.id) || typeof confirm!=="boolean")
+  async workNoteWithdrawal(input: WorkNoteWithdrawalIntent, confirm: boolean): Promise<WorkNoteWithdrawalStatus> {
+    const profile = this.storage.profile.get();
+    if (!profile || profile.type !== "user" || !CYBERNEST_MANAGER_UUID.test(profile.id) || typeof confirm !== "boolean")
       throw new Error("Manager Knowledge permission_denied.");
-    const {workspace,chat,operation,note,version}=input;
-    const ws=this.#workNoteWorkspace(profile.id,workspace,chat);
-    const fixed=await ws.ownerWithdrawal(this.ctx.id.toString(),chat,operation,note,version);
+    const {workspace, chat, operation, note, version} = input;
+    const ws = this.#workNoteWorkspace(profile.id, workspace, chat);
+    const fixed = await ws.ownerWithdrawal(this.ctx.id.toString(), chat, operation, note, version);
     if (fixed.receipt) return "withdrawn";
-    if (!fixed.draftJson || typeof fixed.version!=="string") throw new Error("Manager Knowledge invalid_input.");
-    const account=(await this.#readManagerKnowledgeAccountSlots(profile.id))[0];
-    if (account?.kind!=="bound") throw new Error("Manager Knowledge dependency_unavailable.");
-    this.#requireManagerKnowledgePreflight(profile.id);
-    const raw=await (account.record.account as unknown as ManagerKnowledgeAccountStub).commitOwnerWithdrawal(profile.id,JSON.parse(fixed.draftJson),confirm);
-    if (!isRecord(raw)) throw new Error("Manager Knowledge integrity_failure.");
-    if (raw.ok===false && raw.code==="conflict") return "conflict";
-    if (raw.ok!==true || !isRecord(raw.value)) throw new Error("Manager Knowledge dependency_unavailable.");
-    const receipt=raw.value;
-    if (receipt.status==="not_found" && !confirm) return "ready";
-    if (receipt.status==="conflict") return "conflict";
-    if (receipt.status==="pending") return "pending";
-    if (receipt.status!=="saved" || receipt.note!==note || receipt.version!==fixed.version ||
-        typeof receipt.generation!=="number" || !Number.isSafeInteger(receipt.generation)) throw new Error("Manager Knowledge integrity_failure.");
-    await ws.acknowledgeOwnerWorkNote(this.ctx.id.toString(),chat,operation,{note,version:fixed.version,generation:receipt.generation});
-    return "withdrawn";
+    if (fixed.failure) return fixed.failure;
+    if (!fixed.draftJson || !fixed.version) throw new Error("Manager Knowledge invalid_input.");
+    const account = await this.#workNoteAccount(profile.id);
+    this.#workNoteWorkspace(profile.id, workspace, chat);
+    const raw = await account.commitOwnerWithdrawal(profile.id, JSON.parse(fixed.draftJson), confirm);
+    if (!isRecord(raw) || (!confirm && raw.ok !== true)) throw new Error("Manager Knowledge dependency_unavailable.");
+
+    const settlement = workNoteSettlement(raw, {note, version: fixed.version});
+    if (settlement) {
+      await this.acknowledgeManagerWorkNote(profile.id, workspace, chat, operation, settlement);
+      return "failure" in settlement ? settlement.failure : "withdrawn";
+    }
+    if (raw.ok !== true || !isRecord(raw.value)) throw new Error("Manager Knowledge dependency_unavailable.");
+    const receipt = raw.value;
+    if (!confirm && receipt.status === "not_found") return "ready";
+    if (receipt.status === "pending" && receipt.note === note && receipt.version === fixed.version) return "pending";
+    throw new Error("Manager Knowledge integrity_failure.");
   }
 
   async checkWorkspaceWorkWiki(workspaceId:string,chat:number,use:import("./work-note.js").WorkWikiUse):Promise<boolean> {
     const profile=this.storage.profile.get();
     if (!profile || profile.type!=="user" || !CYBERNEST_MANAGER_UUID.test(profile.id)) return false;
     this.#workNoteWorkspace(profile.id,workspaceId,chat);
-    const account=(await this.#readManagerKnowledgeAccountSlots(profile.id))[0];
-    if (account?.kind!=="bound") throw new Error("Manager Knowledge dependency_unavailable.");
-    return (account.record.account as unknown as ManagerKnowledgeAccountStub).checkOwnerWorkWiki(profile.id,use);
+    const account = await this.#workNoteAccount(profile.id);
+    return account.checkOwnerWorkWiki(profile.id, use);
   }
 
   #workNoteWorkspace(managerId:string,workspaceId:string,chat:number) {
@@ -1115,10 +1227,22 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   }
 
   async freezeManagerWorkNote(managerId:string,workspaceId:string,chat:number,proposal:unknown) {
-    return this.#workNoteWorkspace(managerId,workspaceId,chat).freezeOwnerWorkNote(this.ctx.id.toString(),chat,proposal);
+    const draft = await this.#workNoteWorkspace(managerId,workspaceId,chat).freezeOwnerWorkNote(this.ctx.id.toString(),chat,proposal);
+    this.#workNoteResultsChanged({workspace: workspaceId, chat, operation: draft.operation});
+    return draft;
   }
-  async acknowledgeManagerWorkNote(managerId:string,workspaceId:string,chat:number,operation:string,receipt:{note:string;version:string;generation:number}) {
-    return this.#workNoteWorkspace(managerId,workspaceId,chat).acknowledgeOwnerWorkNote(this.ctx.id.toString(),chat,operation,receipt);
+  async acknowledgeManagerWorkNote(managerId: string, workspaceId: string, chat: number, operation: string, receipt: WorkNoteSettlement) {
+    const ws = this.#workNoteWorkspace(managerId, workspaceId, chat);
+    const owner = this.ctx.id.toString();
+    if ("failure" in receipt) await ws.settleOwnerWorkNoteFailure(owner, chat, operation, receipt.note, receipt.version, receipt.failure);
+    else await ws.acknowledgeOwnerWorkNote(owner, chat, operation, receipt);
+    this.#workNoteResultsChanged({workspace: workspaceId, chat, operation});
+  }
+
+  #workNoteResultsChanged(location: WorkNoteResultLocation) {
+    this.ctx.waitUntil(Promise.allSettled([...this.#notificationSubscribers.values()].map(
+      async subscriber => { await subscriber.workNoteResultsChanged(location); },
+    )));
   }
 
   /**
@@ -1517,7 +1641,16 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   }
 
   defaultWorkspace(mode: "prepare" | "observe"): string | null {
-    return this.storage.transaction(() => {
+    const result = this.#resolveDefaultWorkspace(mode);
+    return result.status === "ready" ? result.id : null;
+  }
+
+  inspectDefaultWorkspace(): DefaultWorkspaceState {
+    return this.#resolveDefaultWorkspace("observe");
+  }
+
+  #resolveDefaultWorkspace(mode: "prepare" | "observe"): DefaultWorkspaceState {
+    return this.storage.transaction((): DefaultWorkspaceState => {
       let records: GadgetRecord[];
       try {
         records = Array.from(this.storage.gadgets.list());
@@ -1526,26 +1659,27 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
           event: "workspace.default.metadata.read.failed",
           error,
         });
-        return null;
+        return {status: "unknown"};
       }
-      if (!records.every(isValidGadgetRecord)) return null;
+      if (!records.every(isValidGadgetRecord)) return {status: "unknown"};
       for (const {id} of records) {
         try {
           this.ctx.exports.OverseerDurableObject.idFromString(id);
         } catch (error) {
-          if (error instanceof TypeError) return null;
+          if (error instanceof TypeError) return {status: "unknown"};
           throw error;
         }
       }
 
       const owned = records.filter((gadget) => gadget.owner === undefined);
-      if (owned.some((gadget) => !isFullyCreated(gadget))) return null;
-      if (owned.length === 1) return owned[0]!.id;
-      if (owned.length > 1 || mode === "observe") return null;
+      if (owned.some((gadget) => !isFullyCreated(gadget))) return {status: "unknown"};
+      if (owned.length === 1) return {status: "ready", id: owned[0]!.id};
+      if (owned.length > 1) return {status: "unknown"};
+      if (mode === "observe") return {status: "empty"};
 
       const id = this.ctx.exports.OverseerDurableObject.newUniqueId().toString();
       this.#writeNewGadgetRecord(id, "Untitled Workspace", owned.length);
-      return id;
+      return {status: "ready", id};
     });
   }
 

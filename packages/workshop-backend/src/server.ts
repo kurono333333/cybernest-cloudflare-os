@@ -178,7 +178,7 @@ export class ManagerKnowledgeSourceReader
     return "cybernest-knowledge-source-read-v1";
   }
 
-  async acknowledgeWorkNote(workspace:string,chat:number,operation:string,receipt:{note:string;version:string;generation:number}):Promise<void> {
+  async acknowledgeWorkNote(workspace:string,chat:number,operation:string,receipt:import("@gadgets/workshop-shared/api").WorkNoteSettlement):Promise<void> {
     const {managerId}=this.ctx.props;
     if (!CYBERNEST_MANAGER_UUID.test(managerId)) throw new TypeError("Knowledge source reader requires a Manager binding.");
     const ns=this.ctx.exports.UserDurableObject;
@@ -383,13 +383,35 @@ class AuthenticatedApiImpl extends RpcTarget implements AuthenticatedApi {
     return admins.includes(name);
   }
 
+  #checkWorkNoteSession(): void {
+    if (this.accessSession?.expiresAt !== undefined && this.accessSession.expiresAt <= Date.now()) {
+      throw new Error("Access session expired.");
+    }
+  }
+
+  readWorkNoteResults(cursor: import("@gadgets/workshop-shared/api").WorkNoteResultCursor | null):
+      Promise<import("@gadgets/workshop-shared/api").WorkNoteResultPage> {
+    this.#checkWorkNoteSession();
+    return retryOnDoReset(() => this.#user.readWorkNoteResults(cursor));
+  }
+
+  resumeWorkNoteDelivery(notice: import("@gadgets/workshop-shared/api").WorkNoteNotice): Promise<void> {
+    this.#checkWorkNoteSession();
+    return this.#user.resumeWorkNoteDelivery(notice);
+  }
+
+  dismissWorkNoteResult(notice: import("@gadgets/workshop-shared/api").WorkNoteNotice): Promise<void> {
+    this.#checkWorkNoteSession();
+    return this.#user.dismissWorkNoteResult(notice);
+  }
+
   workNoteWithdrawal(input:import("@gadgets/workshop-shared/api").WorkNoteWithdrawalIntent,confirm:boolean) {
-    if (this.accessSession?.expiresAt !== undefined && this.accessSession.expiresAt <= Date.now()) throw new Error("Access session expired.");
+    this.#checkWorkNoteSession();
     return this.#user.workNoteWithdrawal(input,confirm);
   }
 
   readOwnWorkNote(note:string,version:string):Promise<{note:string;version:string;markdown:string;generation:number;experiences?:{ref:string;start:number}[]}|null> {
-    if (this.accessSession?.expiresAt !== undefined && this.accessSession.expiresAt <= Date.now()) throw new Error("Access session expired.");
+    this.#checkWorkNoteSession();
     return retryOnDoReset(()=>this.#user.readOwnWorkNote(note,version));
   }
 
@@ -606,6 +628,10 @@ class AuthenticatedApiImpl extends RpcTarget implements AuthenticatedApi {
     return result;
   }
 
+  inspectDefaultWorkspace(): Promise<import("@gadgets/workshop-shared/api").DefaultWorkspaceState> {
+    return retryOnDoReset<import("@gadgets/workshop-shared/api").DefaultWorkspaceState>(() => this.#user.inspectDefaultWorkspace());
+  }
+
   defaultWorkspace(mode: "prepare" | "observe"): Promise<string | null> {
     return mode === "observe"
       ? retryOnDoReset(() => this.#user.defaultWorkspace(mode))
@@ -814,12 +840,12 @@ class AuthenticatedApiImpl extends RpcTarget implements AuthenticatedApi {
           return;  // agent spawners are created in phase two
         }
         try {
-          let id = await gk.getId();
-          createdIds.set(bindingName, id);
+          const bindingId = await gk.getId();
+          createdIds.set(bindingName, bindingId);
           // A spawnerOnly binding exists purely to feed some spawner's env; it is not bound
           // into the gadget itself.
           if (!blueprintBinding.spawnerOnly) {
-            await gadget.bind(bindingName, id);
+            await gadget.bind(bindingName, bindingId);
           }
         } finally {
           gk[Symbol.dispose]();
@@ -844,12 +870,12 @@ class AuthenticatedApiImpl extends RpcTarget implements AuthenticatedApi {
         if (target.type === "gadget") {
           env[envName] = gadgetId;
         } else {
-          let id = createdIds.get(target.name);
-          if (id === undefined) {
+          const bindingId = createdIds.get(target.name);
+          if (bindingId === undefined) {
             throw new Error(`Agent spawner binding "${bindingName}" references binding ` +
                 `"${target.name}", which was not assigned.`);
           }
-          env[envName] = id;
+          env[envName] = bindingId;
         }
       }
 
@@ -1016,14 +1042,14 @@ function newCybernestBootstrapWebSocketResponse(
   server.accept();
 
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let disposeSession = (): void => {};
+  let disposeSession: (() => void) | undefined;
   let finished = false;
   const cleanup = (): void => {
     if (finished) return;
     finished = true;
     if (timer !== undefined) clearTimeout(timer);
     server.removeEventListener("close", cleanup);
-    disposeSession();
+    disposeSession?.();
   };
   const closeConnection = (): void => {
     try {

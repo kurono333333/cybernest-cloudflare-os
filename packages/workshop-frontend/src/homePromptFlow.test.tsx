@@ -11,9 +11,14 @@ const testState = vi.hoisted(() => {
   const defaultWorkspace = vi.fn<(action: 'observe' | 'prepare') => Promise<string | null>>(
     async () => null,
   );
+  async function inspectDefaultWorkspace(this: { defaultWorkspace: typeof defaultWorkspace }): Promise<import("@gadgets/workshop-shared/api").DefaultWorkspaceState> {
+    const id = await this.defaultWorkspace('observe');
+    return id ? { status: 'ready' as const, id } : { status: 'empty' as const };
+  }
   return {
+    inspectDefaultWorkspace,
     addToast: vi.fn<(toast: unknown) => void>(),
-    authenticatedApi: { listModels, newGadget, defaultWorkspace },
+    authenticatedApi: { listModels, newGadget, defaultWorkspace, inspectDefaultWorkspace },
     currentUser: { id: "user-a", name: "User A" },
     listModels,
     navigate: vi.fn<(options: unknown) => void>(),
@@ -38,6 +43,7 @@ vi.mock("./AuthContext", () => ({
   useAuthenticatedApi: () => ({
     authenticatedApi: testState.authenticatedApi,
     currentUser: testState.currentUser,
+    isCurrentUserConfirmed: true,
   }),
 }));
 
@@ -79,7 +85,9 @@ describe("Home prompt route flow", () => {
       listModels: testState.listModels,
       newGadget: testState.newGadget,
       defaultWorkspace: testState.defaultWorkspace,
+      inspectDefaultWorkspace: testState.inspectDefaultWorkspace,
     };
+    sessionStorage.clear();
     localStorage.clear();
     testState.seeds.length = 0;
     testState.draftStorageKeys.length = 0;
@@ -144,6 +152,17 @@ describe("Home prompt route flow", () => {
       params: { id: 'workspace-prepared' },
       search: {},
     });
+  });
+
+  it("offers observation only when storage cannot choose a workspace", async () => {
+    testState.authenticatedApi = {
+      ...testState.authenticatedApi,
+      inspectDefaultWorkspace: async () => ({ status: 'unknown' }),
+    };
+    await mountCybernestHome();
+    expect(container!.querySelector('[role="alert"]')).toBeTruthy();
+    expect(container!.textContent).not.toContain('Prepare workspace');
+    expect(testState.defaultWorkspace).not.toHaveBeenCalled();
   });
 
   it("observes after an uncertain prepare and never prepares again", async () => {
@@ -238,6 +257,8 @@ describe("Home prompt route flow", () => {
 
     expect(oldRootDefaultWorkspace).toHaveBeenCalledWith('prepare');
     expect(newRootDefaultWorkspace).toHaveBeenCalledExactlyOnceWith('observe');
+    expect(container!.querySelector('[role="alert"]')).toBeTruthy();
+    expect(container!.textContent).not.toContain('Prepare workspace');
     expect(testState.navigate).not.toHaveBeenCalled();
   });
 });

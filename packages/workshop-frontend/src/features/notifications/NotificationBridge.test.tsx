@@ -73,6 +73,22 @@ describe("NotificationBridge", () => {
     container.remove();
   });
 
+  it("refreshes work note results on subscription and live changes without a push toast", async () => {
+    const changed = vi.fn<(event: Event) => void>();
+    window.addEventListener("cybernest:work-note-results-changed", changed);
+    try {
+      await render();
+      expect(changed).toHaveBeenCalledTimes(1);
+      const location = {workspace: "work", chat: 3, operation: "one"};
+      await act(async () => subscribers[0].workNoteResultsChanged(location));
+      expect(changed.mock.calls.at(-1)?.[0]).toMatchObject({detail: location});
+      expect(changed).toHaveBeenCalledTimes(2);
+      expect(addToast).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener("cybernest:work-note-results-changed", changed);
+    }
+  });
+
   it("keeps one subscription across rerenders and declines while hidden", async () => {
     await render();
     // Kumo returns a new toast manager whenever its consumer renders; resubscribing on each one
@@ -92,6 +108,14 @@ describe("NotificationBridge", () => {
     // A User DO reset releases the subscriber while the session lives on.
     await release(0);
     expect(authenticatedApi.subscribeToNotifications).toHaveBeenCalledTimes(2);
+    const changes = vi.fn<() => void>();
+    window.addEventListener("cybernest:work-note-results-changed", changes);
+    try {
+      await act(async () => subscribers[0].workNoteResultsChanged({workspace: "work", chat: 1, operation: "stale"}));
+      expect(changes).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener("cybernest:work-note-results-changed", changes);
+    }
     await act(() => subscribers[1].notify(notification));
     expect(addToast).toHaveBeenCalledTimes(1);
 

@@ -225,6 +225,8 @@ export interface NotificationSubscriber extends RpcTarget {
    * push delivery.
    */
   notify(notification: UserNotification): Promise<void>;
+  /** Re-read the visible owner’s work-note results after an outbox change. */
+  workNoteResultsChanged(location: WorkNoteResultLocation): Promise<void>;
 }
 
 /**
@@ -505,11 +507,55 @@ export type DeviceSessionHandoffStart = {
 };
 
 /** Top-level API exposed to the user after they have authenticated. */
+export type DefaultWorkspaceState = {status: "ready"; id: string} | {status: "empty"} | {status: "unknown"};
+
+export type WorkNoteFailure = "conflict" | "integrity_error" | "quota_exceeded" | "invalid_input";
+export type WorkNoteWithdrawalStatus = "ready" | "pending" | "withdrawn" | WorkNoteFailure;
+export type WorkNoteSettlement =
+  | {note: string; version: string; generation: number}
+  | {note: string; version: string; failure: WorkNoteFailure};
+
+export function isWorkNoteFailure(code: unknown): code is WorkNoteFailure {
+  return code === "conflict" || code === "integrity_error" || code === "quota_exceeded" || code === "invalid_input";
+}
+
+/** Only a definite writer response can settle a frozen draft. */
+export function workNoteSettlement(result: unknown, draft: {note?: string; version?: string}): WorkNoteSettlement | undefined {
+  if (!result || typeof result !== "object" || !("ok" in result)) return;
+  if (result.ok === false && "code" in result && isWorkNoteFailure(result.code) && draft.note && draft.version)
+    return {note: draft.note, version: draft.version, failure: result.code};
+  if (result.ok !== true || !("value" in result)) return;
+  const receipt = result.value;
+  if (!receipt || typeof receipt !== "object" || !("status" in receipt)) return;
+  if (receipt.status !== "saved" && !isWorkNoteFailure(receipt.status)) return;
+  if (!("note" in receipt) || typeof receipt.note !== "string" ||
+      !("version" in receipt) || typeof receipt.version !== "string" ||
+      (draft.note !== undefined && receipt.note !== draft.note) ||
+      (draft.version !== undefined && receipt.version !== draft.version))
+    throw new Error("Work note receipt does not match the frozen draft.");
+  const {note, version} = receipt;
+  if (receipt.status !== "saved") return {note, version, failure: receipt.status};
+  if (!("generation" in receipt) || typeof receipt.generation !== "number" ||
+      !Number.isSafeInteger(receipt.generation) || receipt.generation < 1)
+    throw new Error("Invalid saved work note generation.");
+  return {note, version, generation: receipt.generation};
+}
+
+export type WorkNoteResultStatus = "saved" | "withdrawn" | "feedback" | WorkNoteFailure | "pending" | "withdrawal_pending" | "awaiting_confirmation" | "unavailable";
+export type WorkNoteNotice = {workspace: string; workspaceTitle?: string; chat: number; operation: string; status: WorkNoteResultStatus; confirmation?: {note: string; version: string}};
+export type WorkNoteResultLocation = Pick<WorkNoteNotice, "workspace" | "chat" | "operation">;
+export type WorkNoteResultCursor = {workspace: string; after?: string; target?: Pick<WorkNoteResultLocation, "chat" | "operation">};
+export type WorkNoteResultPage = {items: WorkNoteNotice[]; next: WorkNoteResultCursor | null};
+
 export type WorkNoteWithdrawalIntent = {workspace:string; chat:number; operation:string; note:string; version:string};
 
 export interface AuthenticatedApi extends RpcTarget {
+  /** Page through the owner's pending and completed operations on OS startup or reconnect. */
+  readWorkNoteResults(cursor: WorkNoteResultCursor | null): Promise<WorkNoteResultPage>;
+  resumeWorkNoteDelivery(notice: WorkNoteNotice): Promise<void>;
+  dismissWorkNoteResult(notice: WorkNoteNotice): Promise<void>;
   /** Look up this owner's frozen withdrawal, or deliver it after confirmation in the source view. */
-  workNoteWithdrawal(input: WorkNoteWithdrawalIntent, confirm:boolean):Promise<"ready"|"pending"|"withdrawn"|"conflict">;
+  workNoteWithdrawal(input: WorkNoteWithdrawalIntent, confirm: boolean): Promise<WorkNoteWithdrawalStatus>;
   /** Read a current saved note through the authenticated owner's private Knowledge role. */
   readOwnWorkNote(note:string,version:string):Promise<{note:string;version:string;markdown:string;generation:number;experiences?:{ref:string;start:number}[]}|null>;
   /** Get profile info for the user who is logged in. */
@@ -737,6 +783,8 @@ export interface AuthenticatedApi extends RpcTarget {
    * `observe` is read-only and returns null when native metadata cannot identify one safe choice.
    */
   defaultWorkspace(mode: "prepare" | "observe"): Promise<string | null>;
+  /** Inspect native metadata without creating a workspace. */
+  inspectDefaultWorkspace(): Promise<DefaultWorkspaceState>;
 
   /**
    * List metadata about all the user's Gadgets. Used to display the front-page listing.
@@ -4705,7 +4753,31 @@ export type SlashCommandChoice = {
  * running (`activeAgent` becomes unset in the chat metadata), or when a `streamReset` event
  * arrives.
  */
-export type AiChatStreamEvent = {
+export type WorkWikiVisibility = {
+  ranges: {from: number; through: number}[];
+  retained: {sequence: number; message: string}[];
+};
+
+export function withinWorkWikiRanges(sequence: number, ranges: WorkWikiVisibility["ranges"]): boolean {
+  return ranges.some(({from, through}) => from <= sequence && sequence <= through);
+}
+
+/** Apply the same visibility decision to model history, RPC delivery, and earlier cached pages. */
+export function visibleWikiChatMessage(row: AiChatMessage, visibility?: WorkWikiVisibility): AiChatMessage | undefined {
+  if (!visibility || (row.type === "message" && row.author?.type === "user") ||
+      !withinWorkWikiRanges(row.sequence, visibility.ranges)) return row;
+  const kept = visibility.retained.find(entry => entry.sequence === row.sequence);
+  if (!kept) return undefined;
+  const {chatId, sequence, timestamp, author} = row;
+  return {chatId, sequence, timestamp, author, type: "message", message: kept.message};
+}
+
+/** A checkpoint summarizes every message before its exclusive boundary. */
+export function wikiAllowsCheckpoint(visibility: WorkWikiVisibility | undefined, boundary: number): boolean {
+  return !visibility?.ranges.some(range => range.from < boundary);
+}
+
+export type AiChatStreamEvent = ({type: "workWikiVisibility"} & WorkWikiVisibility) | {
   /** The turn is summarizing older context before it can continue, or before `/compact` ends. */
   type: "compacting";
 } | {

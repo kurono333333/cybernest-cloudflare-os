@@ -138,6 +138,8 @@ class Subscriber extends RpcTarget {
     super();
   }
 
+  async workNoteResultsChanged(): Promise<void> {}
+
   notify(notification: UserNotification): Promise<void> {
     return this.answer(notification);
   }

@@ -26,6 +26,9 @@ import {
   LegacyWorkspace, MINUTE, T0, USER, expectHeadsMatchDoc, readDocFiles, setFile,
 } from "./legacy-workspace";
 import { makePreIndexActionStorage, putAction } from "./fixtures.js";
+import { collection, createTypedStorage } from "@gadgets/typed-storage";
+import { chatKeyPrefix } from "../src/storage-schema/overseer-storage";
+import type { WorkNoteOutboxRecord } from "../src/work-note";
 
 declare module "cloudflare:workers" {
   interface ProvidedEnv {
@@ -178,6 +181,32 @@ describe("git-storage migration via the Overseer constructor", () => {
       expect(await impl.gitStore.readCommitFiles(rightLog[1].oid))
           .toEqual(readDocFiles(ws.docAt(6), "3"));
     });
+  });
+});
+
+it("backfills undismissed results from a version-5 workspace without losing settled receipts", async () => {
+  const name = "work-note-outbox-v5";
+  await inOverseer(name, async impl => {
+    const legacy = createTypedStorage(impl.ctx.storage, {
+      collections: {
+        workNoteOutbox: collection<WorkNoteOutboxRecord>()({
+          primaryKey: row => chatKeyPrefix(row.chat) + row.operation,
+        }),
+      },
+    });
+    for (const [i, operation] of ["dismissed", "visible"].entries()) {
+      legacy.workNoteOutbox.put({ chat: 1, operation, instruction: i, intent: "save",
+        receipt: { note: operation, version: "v1", generation: i + 1 }, dismissed: i === 0 });
+    }
+    expect([...impl.storage.workNoteOutbox.byUndismissed.list()]).toHaveLength(0);
+    impl.storage.version.put(5);
+  });
+  await abortAllDurableObjects();
+  await inOverseer(name, async impl => {
+    const outbox = impl.storage.workNoteOutbox;
+    expect(impl.storage.version.get()).toBe(OVERSEER_STORAGE_VERSION);
+    expect([...outbox.byUndismissed.list()].map(row => row.operation)).toEqual(["visible"]);
+    expect(outbox.get(chatKeyPrefix(1) + "dismissed").receipt.note).toBe("dismissed");
   });
 });
 
@@ -393,7 +422,7 @@ describe("the blueprint-upstream backfill via the Overseer constructor", () => {
       let storage = Object.create(impl.storage, { chatMeta: unread, chats: unread });
       migrateToBlueprintUpstreams(Object.create(impl, { storage: { value: storage } }));
 
-      expect(impl.storage.version.get()).toBe(OVERSEER_STORAGE_VERSION);
+      expect(impl.storage.version.get()).toBe(5);
     });
   });
 });

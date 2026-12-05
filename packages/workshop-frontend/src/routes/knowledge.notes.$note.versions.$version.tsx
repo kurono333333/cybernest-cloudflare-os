@@ -1,6 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
-import type { WorkNoteWithdrawalIntent } from "@gadgets/workshop-shared/api";
+import type { WorkNoteWithdrawalIntent, WorkNoteWithdrawalStatus } from "@gadgets/workshop-shared/api";
 import { useAuthenticatedApi } from "../AuthContext";
 import { useDocumentTitle } from "../useDocumentTitle";
 
@@ -26,7 +26,7 @@ export const Route = createFileRoute("/knowledge/notes/$note/versions/$version")
 });
 
 type View =
-  | { status: "loading" | "missing" | "offline" | "pending" | "withdrawn" | "conflict" }
+  | { status: "loading" | "missing" | "offline" | Exclude<WorkNoteWithdrawalStatus, "ready"> }
   | { status: "ready"; markdown: string; experiences: {ref:string;start:number}[] };
 function WorkNoteSource() {
   const { note, version } = Route.useParams();
@@ -159,6 +159,9 @@ function Source({
             "取り下げ済みです。再び使う場合は、チャットで新しいメモとして記録を指示してください。"}
           {view.status === "conflict" &&
             "この版は現在の対象と一致しません。チャットで最新の版を確認してください。"}
+          {view.status === "integrity_error" && "取り下げ対象のメモを検証できませんでした。"}
+          {view.status === "quota_exceeded" && "保存容量の上限に達し、取り下げを記録できませんでした。"}
+          {view.status === "invalid_input" && "取り下げの指示を処理できませんでした。チャットで対象のメモを確認してください。"}
           {view.status === "missing" && "この版は現在のアカウントでは開けません。"}
           {view.status === "pending" && (
             <>

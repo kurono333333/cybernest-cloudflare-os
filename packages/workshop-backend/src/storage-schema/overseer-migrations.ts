@@ -29,7 +29,15 @@ import type { UserDurableObject } from "../user";
  * new workspace is born at (so it has nothing to migrate). The migrations themselves name
  * their versions literally, since each one's source and target are fixed for good.
  */
-export const OVERSEER_STORAGE_VERSION = 5;
+export const OVERSEER_STORAGE_VERSION = 6;
+
+export function migrateToWorkNoteResultIndex(host: OverseerMigrationHost): void {
+  if (host.storage.version.get() !== 5) return;
+  host.ctx.storage.transactionSync(() => {
+    host.storage.workNoteOutbox.byUndismissed.rebuild();
+    host.storage.version.put(6);
+  });
+}
 
 /**
  * The most chat messages that migrateToBlueprintUpstreams() reads, over all of a workspace's

@@ -1,6 +1,6 @@
 import { exports, RpcStub as NativeRpcStub } from "cloudflare:workers";
 import { createExecutionContext, env, runInDurableObject } from "cloudflare:test";
-import { newWebSocketRpcSession, type RpcStub, type RpcTarget } from "capnweb";
+import { newWebSocketRpcSession, type RpcStub, RpcTarget } from "capnweb";
 import { generateKeyPair, importJWK, SignJWT, type JWK } from "jose";
 import {
   BLUEPRINT_SCREENSHOT_PATH_PREFIX,
@@ -261,7 +261,7 @@ async function connectProductNative(id: string): Promise<Session> {
   const bootstrap = await openProductBootstrap({ origin: TEST_ALLOWED_ORIGIN });
   try {
     const api = await presentProductApi(bootstrap.api, await connectionProof(id));
-    return { socket: bootstrap.socket, api, bootstrapApi: bootstrap.api };
+    return { socket: bootstrap.socket, closeAt: bootstrap.closeAt, api, bootstrapApi: bootstrap.api };
   } catch (error) {
     close(bootstrap);
     throw error;
@@ -1120,6 +1120,254 @@ describe("Cybernest Manager runtime", () => {
       }
     },
   );
+
+  it("keeps the owner's Context Library available to the person and out of automatic chat bindings", async () => {
+    const manager = managerId();
+    await ensure(manager);
+    const session = await connectProductNative(manager);
+    const workspace = await session.api.newGadget();
+    try {
+      const id = (await workspace.getMetadata()).id;
+      const ws = exports.OverseerDurableObject.get(exports.OverseerDurableObject.idFromString(id));
+      const observed = await runInDurableObject(ws, async instance => {
+        const {impl} = instance as unknown as {impl: {
+          storage: {gatekeepers: {put(value: object): void}; chatContext: {put(value: object): void}};
+          prepareChatBindings(chat: number, messages: AiChatMessage[]): Promise<{name: string}[]>;
+          getEnvForAgent(chat: number, bindings: object, execution: number): object;
+          openGatekeeperSession(id: number, facet: object, caller: object): Promise<unknown>;
+        }};
+        const library = 777;
+        const chat = 71;
+        impl.storage.gatekeepers.put({id: library, resourceTitle: "Context Library",
+          creationSpec: {type: "ambient", vendorId: "context"}});
+        impl.storage.chatContext.put({chatId: chat, bindings: {MY_LIBRARY: library}, alwaysAvailableCapsuleIds: [library]});
+        const facet = {startSession: async () => "opened"};
+        const machine = await Promise.resolve().then(() => impl.openGatekeeperSession(library, facet,
+            {from: "agent", chatId: chat})).then(() => "opened", error => error.message);
+        return {
+          seeds: (await impl.prepareChatBindings(chat, [])).map(entry => entry.name),
+          env: Object.keys(impl.getEnvForAgent(chat, {MY_LIBRARY: {type: "workpiece", id: library}}, 1)),
+          machine, human: await impl.openGatekeeperSession(library, facet, {from: "user"}),
+        };
+      });
+      expect(observed.seeds).not.toContain("MY_LIBRARY");
+      expect(observed.env).not.toContain("MY_LIBRARY");
+      expect(observed.machine).toContain("Choose the context document");
+      expect(observed.human).toBe("opened");
+    } finally {
+      workspace[Symbol.dispose]();
+      close(session);
+    }
+  });
+
+  it("filters both replay and live messages on the same subscription", async () => {
+    const id = managerId();
+    await ensure(id);
+    const session = await connectProductNative(id);
+    const workspace = await session.api.newGadget();
+    const wid = (await workspace.getMetadata()).id;
+    const chat = 44;
+    const ws = exports.OverseerDurableObject.get(exports.OverseerDurableObject.idFromString(wid));
+    const received: number[] = [];
+    const invalidated: number[] = [];
+    const deliveryOrder: string[] = [];
+    class Listener extends RpcTarget {
+      streamGeneration() {}
+      metadata() {}
+      deleted() {}
+      stream(chatId: number, event: import("@gadgets/workshop-shared/api").AiChatStreamEvent) {
+        if (chatId === chat && event.type === "workWikiVisibility") invalidated.push(...event.ranges.map(range => range.from));
+      }
+      changeApplied(chatId: number) { if (chatId === chat) deliveryOrder.push("change"); }
+      message(msg: AiChatMessage) {
+        if (msg.chatId === chat) {
+          received.push(msg.sequence);
+          deliveryOrder.push("message");
+        }
+      }
+    }
+    try {
+      const row = (n: number) => ({...historyMessage(chat, n, String(n)),
+        author: {type: "agent" as const, id: "agent", name: "Agent"}});
+      await seedHistory(wid, chat, [row(1), row(2)]);
+      await runInDurableObject(ws, instance => {
+        const live = instance as unknown as {impl: {storage: {
+          workWikiReads: {put(v: object): void}; chatChanges: {put(v: object): void};
+        }}};
+        live.impl.storage.chatChanges.put({chatId: chat, generation: 1, revision: 1, timestamp: new Date(3),
+          author: historyAuthor, change: {}});
+        for (const n of [1, 3]) live.impl.storage.workWikiReads.put({chat, from:n, through:n,
+          signature: String(n).repeat(64), query:{scenes:[], topics:[]}});
+      });
+      const subscription = await workspace.subscribeToChat(new Listener(), new Date(0));
+      await expect.poll(() => deliveryOrder.length).toBe(2);
+      expect(deliveryOrder).toEqual(["message", "change"]);
+      expect(received).toEqual([2]);
+      await runInDurableObject(ws, instance => {
+        const {impl} = instance as unknown as {impl: {
+          storage: {chats: {put(value: AiChatMessage): void}; chatChanges: {put(value: object): void}};
+          emitChatChangeApplied(value: object): void;
+        }};
+        for (const n of [3, 4]) impl.storage.chats.put(row(n));
+        const change = {chatId: chat, generation: 1, revision: 2, timestamp: new Date(5), author: historyAuthor, change: {}};
+        impl.storage.chatChanges.put(change);
+        impl.emitChatChangeApplied(change);
+      });
+      await expect.poll(() => deliveryOrder.length).toBe(4);
+      expect(deliveryOrder).toEqual(["message", "change", "message", "change"]);
+      expect(received).toEqual([2, 4]);
+      expect(invalidated).toEqual([1, 3]);
+      subscription[Symbol.dispose]();
+      invalidated.length = 0;
+      const resumed = await workspace.subscribeToChat(new Listener(), new Date(10_000));
+      await expect.poll(() => invalidated.slice()).toEqual([1, 3]);
+      expect(received).toEqual([2, 4]);
+      resumed[Symbol.dispose]();
+      invalidated.length = 0;
+      const withoutTimestamp = await workspace.subscribeToChat(new Listener());
+      await expect.poll(() => invalidated.slice()).toEqual([1, 3]);
+      withoutTimestamp[Symbol.dispose]();
+      await runInDurableObject(ws, instance => {
+        const {impl} = instance as unknown as {impl: {storage: {workWikiReads: {put(value: object): void}}}};
+        for (let n = 5; n < 72; n++) impl.storage.workWikiReads.put({chat, from: n, through: n,
+          signature: "f".repeat(64), query: {scenes: [], topics: []}});
+      });
+      await workspace.deleteChat(chat);
+      const remainingReads = await runInDurableObject(ws, instance => {
+        const {impl} = instance as unknown as {impl: {storage: {workWikiReads: {list(): Iterable<{chat: number}>}}}};
+        return [...impl.storage.workWikiReads.list()].filter(read => read.chat === chat).length;
+      });
+      expect(remainingReads).toBe(0);
+    } finally {
+      workspace[Symbol.dispose]();
+      close(session);
+      await waitForSocketClose(session.closeAt!, 5000);
+    }
+  });
+
+  it("resumes the receipt scan past a page of provisional workspaces, even if the cursor workspace disappears", async () => {
+    const manager = managerId();
+    await ensure(manager);
+    const session = await connectProductNative(manager);
+    const user = exports.UserDurableObject.getByName(manager);
+    const ids = Array.from({length: 10}, () => exports.OverseerDurableObject.newUniqueId().toString()).toSorted();
+    try {
+      await runInDurableObject(user, instance => {
+        const {storage} = instance as unknown as {storage: {gadgets: {put(value: object): void}}};
+        for (const [i, id] of ids.entries()) {
+          storage.gadgets.put({id, title: "Workspace", created: new Date(), ...(i === 9 ? {lastActive: new Date()} : {})});
+        }
+      });
+      const page = await session.api.readWorkNoteResults(null);
+      expect(page).toMatchObject({items: [], next: {workspace: ids[8]}});
+      await runInDurableObject(user, instance => {
+        const {storage} = instance as unknown as {storage: {gadgets: {delete(id: string): void}}};
+        storage.gadgets.delete(ids[8]!);
+      });
+      expect(await session.api.readWorkNoteResults(page.next)).toMatchObject({items: [], next: null});
+    } finally {
+      close(session);
+    }
+  });
+
+  it("keeps capacity refusals terminal and informs the connected owner", async () => {
+    const manager = managerId();
+    await ensure(manager);
+    const session = await connectProductNative(manager);
+    const workspace = await session.api.newGadget();
+    const changes: unknown[] = [];
+    class Listener extends RpcTarget {
+      async notify() {}
+      async workNoteResultsChanged(location: unknown) { changes.push(location); }
+    }
+    const sub = await session.api.subscribeToNotifications(new Listener());
+    try {
+      const id = (await workspace.getMetadata()).id;
+      const ws = exports.OverseerDurableObject.get(exports.OverseerDurableObject.idFromString(id));
+      const user = exports.UserDurableObject.getByName(manager);
+      const owner = exports.UserDurableObject.idFromName(manager).toString();
+      await runInDurableObject(ws, instance => {
+        const {impl} = instance as unknown as {impl: {storage: {workNoteOutbox: {put(v: object): void}}}};
+        impl.storage.workNoteOutbox.put({chat: 3, operation: "full", instruction: 2, intent: "save",
+          draft: {operation: "full", note: "memo", version: "v1"}});
+      });
+      await user.acknowledgeManagerWorkNote(manager, id, 3, "full", {note: "memo", version: "v1", failure: "quota_exceeded"});
+      const location = {workspace: id, chat: 3, operation: "full"};
+      await expect.poll(() => changes).toEqual([location]);
+      const exact = {workspace: id, target: {chat: 3, operation: "full"}};
+      expect((await session.api.readWorkNoteResults({...exact, target: {chat: 4, operation: "full"}})).items).toEqual([]);
+      const notice = {workspace: id, chat: 3, operation: "full", status: "quota_exceeded" as const};
+      expect(await session.api.readWorkNoteResults(exact)).toMatchObject({items: [notice], next: null});
+      expect(await ws.ownerWorkNoteForDelivery(owner, 3, "full")).toBeNull();
+      await session.api.dismissWorkNoteResult(notice);
+      await expect.poll(() => changes).toEqual([location, location]);
+      expect(await session.api.readWorkNoteResults(exact)).toEqual({items: [], next: null});
+      expect((await ws.listOwnerWorkNoteResults(owner)).items).toEqual([]);
+    } finally {
+      sub[Symbol.dispose]();
+      workspace[Symbol.dispose]();
+      close(session);
+      await waitForSocketClose(session.closeAt!, 5000);
+    }
+  });
+
+  it("pages legacy receipts and keeps feedback distinguishable after dismissal", async () => {
+    const manager = managerId();
+    await ensure(manager);
+    const session = await connectProductNative(manager);
+    const workspace = await session.api.newGadget();
+    try {
+      const id = (await workspace.getMetadata()).id;
+      const ws = exports.OverseerDurableObject.get(exports.OverseerDurableObject.idFromString(id));
+      const owner = exports.UserDurableObject.idFromName(manager).toString();
+      await runInDurableObject(ws, instance => {
+        const {impl} = instance as unknown as {impl: {storage: {workNoteOutbox: {put(value: object): void}}}};
+        for (let n = 1; n <= 9; n++) {
+          impl.storage.workNoteOutbox.put({chat: n, operation: "op" + n, instruction: 2,
+            intent: JSON.stringify(["scope", n === 1 ? "feedback" : "save"]),
+            receipt: {note: "n" + n, version: "v" + n, generation: n}});
+        }
+      });
+      const first = await ws.listOwnerWorkNoteResults(owner);
+      expect(first.items).toHaveLength(8);
+      expect(first.items[0]).toMatchObject({operation: "op1", mode: "feedback", saved: true});
+      await ws.dismissOwnerWorkNoteResult(owner, {workspace: id, chat: 1, operation: "op1", status: "feedback"});
+      const remaining = await ws.listOwnerWorkNoteResults(owner);
+      expect(remaining.items.map(row => row.operation)).toEqual(first.items.slice(1).map(row => row.operation).concat("op9"));
+      expect(remaining.next).toBeNull();
+      const last = await ws.listOwnerWorkNoteResults(owner, first.next!);
+      expect(last.items.map(row => row.operation)).toEqual(["op9"]);
+      expect(last.next).toBeNull();
+    } finally {
+      workspace[Symbol.dispose]();
+      close(session);
+    }
+  });
+
+  it("returns the last visible message when hidden rows precede a full page", async () => {
+    const id = managerId();
+    await ensure(id);
+    const session = await connectProductNative(id);
+    const workspace = await session.api.newGadget();
+    const wid = (await workspace.getMetadata()).id;
+    const chat = 45;
+    try {
+      const rows = Array.from({length:502}, (_,i) => ({...historyMessage(chat,i+1,String(i+1)),
+        author:{type:"agent" as const,id:"agent",name:"Agent"}}));
+      await seedHistory(wid,chat,rows);
+      const ws = exports.OverseerDurableObject.get(exports.OverseerDurableObject.idFromString(wid));
+      await runInDurableObject(ws, instance => {
+        const live = instance as unknown as {impl: {storage: {workWikiReads: {put(v: object): void}}}};
+        live.impl.storage.workWikiReads.put({chat,from:1,through:2,signature:"a".repeat(64),query:{scenes:[],topics:[]}});
+      });
+      const page = await workspace.getChatHistory(chat);
+      expect(page.messages).toHaveLength(500);
+      expect(page.messages.at(-1)?.sequence).toBe(502);
+    } finally {
+      workspace[Symbol.dispose]();
+      close(session);
+    }
+  });
 
   it("keeps native checkpoint pages intact while paging backward", async () => {
     const id = managerId();

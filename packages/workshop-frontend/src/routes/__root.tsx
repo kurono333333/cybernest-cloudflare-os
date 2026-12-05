@@ -14,6 +14,7 @@ import AppShell from '../components/AppShell/AppShell'
 import LoginPage from '../LoginPage'
 import OnboardingWizard from '../OnboardingWizard'
 import AccountSelectionModal from '../components/billing/AccountSelectionModal'
+import { WorkNoteResultNotices } from '../features/cybernest/WorkNoteResultNotices'
 import { NotificationBridge } from '../features/notifications/NotificationBridge'
 import {
   DeviceSessionHandoff,
@@ -167,6 +168,7 @@ function RootComponent() {
         <TooltipProvider>
           <Toasty>
             <NotificationBridge authenticatedApi={authenticatedApi} />
+            {isCybernest && <WorkNoteResultNotices />}
             {!isCybernest && <NativeAppBridge />}
             <AuthenticatedShell
               authenticatedApi={authenticatedApi}

@@ -4,6 +4,10 @@ import {
   TESTS_WITH_TIMEOUT_ENV, vitestTask, withTestTimeout,
 } from '@gadgets/scripts/vitest-task'
 
+const integrationWorkerInputs = [
+  '@gadgets/typed-storage#build', 'build:bundled-blueprints', 'build:browser-runtime',
+]
+
 /**
  * Codegen steps stay separate commands rather than one `&&` string so each caches on its own.
  */
@@ -32,6 +36,12 @@ export default {
         command: withTestTimeout('node scripts/build-browser-runtime.ts'),
         cache: false,
       },
+      'build:isolated-integration-worker': {
+        // Core supplies its own temporary output directory as the final argument.
+        command: withTestTimeout('capnweb-validate build --out'),
+        dependsOn: integrationWorkerInputs,
+        cache: false,
+      },
       /**
        * Builds the validated entrypoint shared by integration-test file workers.
        *
@@ -55,9 +65,7 @@ export default {
        */
       'build:integration-worker': {
         command: withTestTimeout('capnweb-validate build --out .wrangler/validate'),
-        dependsOn: [
-          '@gadgets/typed-storage#build', 'build:bundled-blueprints', 'build:browser-runtime',
-        ],
+        dependsOn: integrationWorkerInputs,
         cache: {
           env: TESTS_WITH_TIMEOUT_ENV,
           input: [{ auto: true }, { pattern: '!**/.wrangler/**', base: 'workspace' }],

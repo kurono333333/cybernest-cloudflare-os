@@ -5,10 +5,12 @@ import { RpcStub, RpcTarget } from "capnweb";
 import type {
   AuthenticatedApi,
   NotificationSubscriber,
+  WorkNoteResultLocation,
   UserNotification,
 } from "@gadgets/workshop-shared/api";
 import { logRpcFailure } from "../../rpcErrors";
 import { nativeApp } from "../native-app/nativeApp";
+import { WORK_NOTE_RESULTS_CHANGED } from "../cybernest/workNoteResultsEvent";
 import { isChatVisible } from "./visibleChat";
 
 const DEVICE_REGISTRATION_EVENT = "cloudflare-os:notification-device-registration";
@@ -25,6 +27,7 @@ class NotificationSubscriberImpl extends RpcTarget implements NotificationSubscr
   constructor(
     private readonly present: (notification: UserNotification) => void,
     private readonly onReleased: () => void,
+    private readonly isCurrent: () => boolean,
   ) {
     super();
   }
@@ -34,6 +37,12 @@ class NotificationSubscriberImpl extends RpcTarget implements NotificationSubscr
       throw new Error("notification client is not visible");
     }
     this.present(notification);
+  }
+
+  async workNoteResultsChanged(location: WorkNoteResultLocation): Promise<void> {
+    if (this.isCurrent() && document.visibilityState === "visible") {
+      window.dispatchEvent(new CustomEvent(WORK_NOTE_RESULTS_CHANGED, {detail: location}));
+    }
   }
 
   // capnweb calls this once the server drops its last reference to the subscriber.
@@ -141,10 +150,15 @@ export const NotificationBridge = ({
         // Released while still ours, after it took: the User DO reset and forgot it. (A failed
         // subscribe releases it too, so `live` keeps that from retrying in a loop.)
         if (live && subscription === nextSubscription) updateSubscription();
-      }) as unknown as RpcStub<NotificationSubscriber>;
+      }, () => subscription === nextSubscription) as unknown as RpcStub<NotificationSubscriber>;
       let nextSubscription = authenticatedApi.subscribeToNotifications(subscriber);
       subscription = nextSubscription;
-      nextSubscription.then(() => { live = true; }, error => {
+      nextSubscription.then(() => {
+        if (subscription !== nextSubscription) return;
+        live = true;
+        // Catch up on writes made while hidden or while the subscription was connecting.
+        window.dispatchEvent(new Event(WORK_NOTE_RESULTS_CHANGED));
+      }, error => {
         if (subscription !== nextSubscription) return;
         logRpcFailure("Notification subscription failed:", error);
       });

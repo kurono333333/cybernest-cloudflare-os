@@ -13,6 +13,7 @@
 // This file has no runtime dependency on any other backend module, so any of them may import it
 // without creating a cycle.
 
+import type { WorkNoteOutboxRecord } from "../work-note.js";
 import type { RpcTarget } from "capnweb";
 import type { RpcStub as NativeRpcStub } from "cloudflare:workers";
 import type {
@@ -1419,8 +1420,11 @@ export function makeOverseerStorage(storage: DurableObjectStorage) {
         primaryKey: row => chatKeyPrefix(row.chat) + row.from + "/" + row.signature,
       }),
 
-      workNoteOutbox: collection<import("../work-note.js").WorkNoteOutboxRecord>()({
+      workNoteOutbox: collection<WorkNoteOutboxRecord>()({
         primaryKey: row => chatKeyPrefix(row.chat) + row.operation,
+        uniqueIndexes: {
+          byUndismissed: (row: WorkNoteOutboxRecord) => row.dismissed ? null : chatKeyPrefix(row.chat) + row.operation,
+        },
       }),
 
       chats: collection<StoredChatMessage>()({

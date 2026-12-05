@@ -298,6 +298,7 @@ describe("atomic default workspace on the native OS Worker", () => {
     const session = await connectNative(id);
     const workspaces: WorkspaceStub[] = [];
     try {
+      await expect(session.api.inspectDefaultWorkspace()).resolves.toEqual({ status: "empty" });
       // Account/profile bootstrap and read-only observation do not create a workspace.
       expect(await readRecords(id)).toEqual([]);
       await expect(session.api.defaultWorkspace("observe")).resolves.toBeNull();
@@ -314,6 +315,7 @@ describe("atomic default workspace on the native OS Worker", () => {
       const [defaultId] = ids;
       if (defaultId === undefined) throw new Error("Expected a prepared workspace ID.");
 
+      await expect(session.api.inspectDefaultWorkspace()).resolves.toEqual({ status: "ready", id: defaultId });
       const recordsAfterPrepare = await readRecords(id);
       expect(ownedFullRecords(recordsAfterPrepare)).toHaveLength(1);
       expect(ownedFullRecords(recordsAfterPrepare)[0]?.id).toBe(defaultId);
@@ -334,6 +336,7 @@ describe("atomic default workspace on the native OS Worker", () => {
       expect(new Set(ordinaryIds).size).toBe(2);
       expect(ordinaryIds).not.toContain(defaultId);
       expect(ownedFullRecords(await readRecords(id))).toHaveLength(3);
+      await expect(session.api.inspectDefaultWorkspace()).resolves.toEqual({ status: "unknown" });
     } finally {
       for (const workspace of workspaces) workspace[Symbol.dispose]();
       try {
