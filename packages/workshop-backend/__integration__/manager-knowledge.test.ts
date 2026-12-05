@@ -79,6 +79,22 @@ const capabilityFactory = (): CapabilityFactory =>
   (env as unknown as { MANAGER_KNOWLEDGE_CAPABILITY_FACTORY: CapabilityFactory })
     .MANAGER_KNOWLEDGE_CAPABILITY_FACTORY;
 
+const accountSnapshot = (value: unknown) => {
+  if (value === undefined) return undefined;
+  const record = value as {
+    id: number;
+    vendorId: string;
+    description: unknown;
+    autoProvisioned?: boolean;
+  };
+  return {
+    id: record.id,
+    vendorId: record.vendorId,
+    description: record.description,
+    autoProvisioned: record.autoProvisioned,
+  };
+};
+
 const userKnowledgeStorageSnapshot = async (
   user: DurableObjectStub<ManagerKnowledgeUser>,
 ): Promise<{
@@ -100,21 +116,6 @@ const userKnowledgeStorageSnapshot = async (
       };
     };
     const storage = target.storage;
-    const accountSnapshot = (value: unknown) => {
-      if (value === undefined) return undefined;
-      const record = value as {
-        id: number;
-        vendorId: string;
-        description: unknown;
-        autoProvisioned?: boolean;
-      };
-      return {
-        id: record.id,
-        vendorId: record.vendorId,
-        description: record.description,
-        autoProvisioned: record.autoProvisioned,
-      };
-    };
     return {
       created: storage.created.get(),
       profile: storage.profile.get(),
