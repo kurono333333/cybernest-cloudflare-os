@@ -294,6 +294,6 @@ export function decodeWorkNoteProposal(raw: unknown): WorkNoteProposal {
   return raw as WorkNoteProposal;
 }
 export function isUnquotedDirective(message: string, directive: string): boolean {
-  const unquoted = message.replace(/「[^」]*」|『[^』]*』|“[^”]*”|"[^"]*"|\x60[^\x60]*\x60/gu, " ");
+  const unquoted = message.replace(/\u300c[^\u300d]*\u300d|\u300e[^\u300f]*\u300f|\u201c[^\u201d]*\u201d|"[^"]*"|\x60[^\x60]*\x60/gu, " ");
   return unquoted.includes(directive.trim());
 }
